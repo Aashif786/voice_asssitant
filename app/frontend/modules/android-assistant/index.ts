@@ -89,7 +89,10 @@ let eventEmitter: EventEmitter | null = null;
 if (Platform.OS === "android") {
   try {
     nativeModule = requireNativeModule("AndroidAssistant");
-    eventEmitter = new EventEmitter(nativeModule);
+    eventEmitter =
+      typeof nativeModule?.addListener === "function"
+        ? nativeModule
+        : new EventEmitter(nativeModule);
   } catch (e) {
     console.warn("[AndroidAssistant] Native module not linked or running in unsupported environment:", e);
   }
@@ -389,8 +392,10 @@ export const AndroidAssistant = {
   },
 
   onWakeWordDetected(callback: (event: { phrase: string; timestamp: number; score?: number }) => void): Subscription | null {
-    if (eventEmitter) {
-      return (eventEmitter as any).addListener("onWakeWordDetected", callback);
+    const emitter: any =
+      typeof nativeModule?.addListener === "function" ? nativeModule : eventEmitter;
+    if (emitter && typeof emitter.addListener === "function") {
+      return emitter.addListener("onWakeWordDetected", callback);
     }
     return null;
   },
@@ -420,18 +425,46 @@ export const AndroidAssistant = {
   },
 
   // Foreground Service & System Assistant Integration
-  async startForegroundListening(phrase: string, sensitivity: string): Promise<{ ok: boolean; message: string }> {
+  async startForegroundListening(phrase: string, sensitivity: string): Promise<{ ok: boolean; status?: string; message: string; phrase?: string; sensitivity?: string }> {
     if (this.isAvailable()) {
       return await nativeModule.startForegroundListening(phrase, sensitivity);
     }
-    return { ok: true, message: "[Simulated] Foreground listening service started with notification." };
+    return { ok: true, status: "listening", phrase, sensitivity, message: "[Simulated] Foreground listening service started with notification." };
   },
 
-  async stopForegroundListening(): Promise<{ ok: boolean; message: string }> {
+  async stopForegroundListening(): Promise<{ ok: boolean; status?: string; message: string }> {
     if (this.isAvailable()) {
       return await nativeModule.stopForegroundListening();
     }
-    return { ok: true, message: "[Simulated] Foreground listening service stopped." };
+    return { ok: true, status: "stopped", message: "[Simulated] Foreground listening service stopped." };
+  },
+
+  async pauseForegroundListening(): Promise<any> {
+    if (this.isAvailable() && nativeModule?.pauseForegroundListening) {
+      return await nativeModule.pauseForegroundListening();
+    }
+    return { ok: true, status: "paused", message: "[Simulated] Foreground listening service paused." };
+  },
+
+  async resumeForegroundListening(): Promise<any> {
+    if (this.isAvailable() && nativeModule?.resumeForegroundListening) {
+      return await nativeModule.resumeForegroundListening();
+    }
+    return { ok: true, status: "listening", message: "[Simulated] Foreground listening service resumed." };
+  },
+
+  async hasPostNotificationsPermission(): Promise<boolean> {
+    if (this.isAvailable() && nativeModule?.hasPostNotificationsPermission) {
+      return await nativeModule.hasPostNotificationsPermission();
+    }
+    return true;
+  },
+
+  async requestPostNotificationsPermission(): Promise<boolean> {
+    if (this.isAvailable() && nativeModule?.requestPostNotificationsPermission) {
+      return await nativeModule.requestPostNotificationsPermission();
+    }
+    return true;
   },
 
   async isForegroundServiceRunning(): Promise<boolean> {

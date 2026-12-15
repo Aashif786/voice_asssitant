@@ -1,8 +1,13 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { onDeviceLlama } from "@/src/services/ai/OnDeviceLlamaEngine";
-import { isBackendConfigured } from "@/src/services/api";
-import { modelService, type ModelInfo, type ModelState, type ModelType } from "@/src/services/models/ModelService";
+import {
+  modelService,
+  type DiscoverFilters,
+  type ModelInfo,
+  type ModelState,
+  type ModelType,
+} from "@/src/services/models/ModelService";
 import { speechRecognition } from "@/src/services/voice";
 
 type Ctx = {
@@ -22,7 +27,7 @@ type Ctx = {
   selectLlm: (id: string) => void;
   selectStt: (id: string | null) => void;
   refreshCatalogue: () => Promise<void>;
-  discover: (query: string, type?: ModelType) => Promise<ModelInfo[]>;
+  discover: (queryOrFilters: string | DiscoverFilters, type?: ModelType) => Promise<ModelInfo[]>;
 };
 
 const ModelsContext = createContext<Ctx | null>(null);
@@ -35,36 +40,34 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
   const [progress, setProgress] = useState<Record<string, number>>({});
   const [errors, setErrors] = useState<Record<string, string>>({});
 
-  const loadLlama = useCallback(
-    (id: string | null) => {
-      const m = id ? models.find((x) => x.id === id) ?? null : null;
-      if (m && m.type === "llm" && m.requiresDownload) {
-        onDeviceLlama.setModel(modelService.pathFor(m.id), m.name);
-        // Pre-warm model in background so first prompt is instantaneous
-        void onDeviceLlama.ensureReady().catch(() => {});
-      } else {
-        onDeviceLlama.setModel(null, m?.name);
-      }
-    },
-    [models]
-  );
+  const modelsRef = useRef(models);
+  useEffect(() => {
+    modelsRef.current = models;
+  }, [models]);
 
-  const applySttSelection = useCallback(
-    (sttId: string | null) => {
-      speechRecognition.setActiveModelId?.(sttId);
-      if (!sttId) {
-        speechRecognition.setModel(null);
-        return;
-      }
-      const m = models.find((x) => x.id === sttId);
-      if (m?.type === "stt" && m.requiresDownload) {
-        speechRecognition.setModel(modelService.pathFor(m.id));
-      } else {
-        speechRecognition.setModel(null);
-      }
-    },
-    [models]
-  );
+  const loadLlama = useCallback((id: string | null) => {
+    const m = id ? modelsRef.current.find((x) => x.id === id) ?? modelService.findModel(id) : null;
+    if (m && m.type === "llm" && m.requiresDownload) {
+      // Point engine at model path only; AgentOrchestrator loads weights lazily on demand
+      void onDeviceLlama.setModel(modelService.pathFor(m.id), m.name);
+    } else {
+      void onDeviceLlama.setModel(null, m?.name);
+    }
+  }, []);
+
+  const applySttSelection = useCallback((sttId: string | null) => {
+    speechRecognition.setActiveModelId?.(sttId);
+    if (!sttId) {
+      speechRecognition.setModel(null);
+      return;
+    }
+    const m = modelsRef.current.find((x) => x.id === sttId) ?? modelService.findModel(sttId);
+    if (m?.type === "stt" && m.requiresDownload && m.execution === "local" && m.format.toUpperCase() === "GGML") {
+      speechRecognition.setModel(modelService.pathFor(m.id));
+    } else {
+      speechRecognition.setModel(null);
+    }
+  }, []);
 
   const refreshCatalogue = useCallback(async () => {
     try {
@@ -77,15 +80,14 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const discover = useCallback(async (query: string, type?: ModelType): Promise<ModelInfo[]> => {
-    try {
-      const results = await modelService.discoverFromProvider(query, type);
+  const discover = useCallback(
+    async (queryOrFilters: string | DiscoverFilters, type?: ModelType): Promise<ModelInfo[]> => {
+      const results = await modelService.discoverFromProvider(queryOrFilters, type);
       setModels(modelService.catalogue());
       return results;
-    } catch {
-      return [];
-    }
-  }, []);
+    },
+    []
+  );
 
   useEffect(() => {
     modelService.loadState().then(async (s) => {
@@ -132,19 +134,19 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
 
   const select = useCallback(
     (id: string) => {
-      const m = models.find((x) => x.id === id);
+      const m = modelsRef.current.find((x) => x.id === id) ?? modelService.findModel(id);
       if (m?.type === "stt") {
         selectStt(id);
       } else {
         selectLlm(id);
       }
     },
-    [models, selectLlm, selectStt]
+    [selectLlm, selectStt]
   );
 
   const download = useCallback(
     (id: string) => {
-      const targetModel = models.find((x) => x.id === id);
+      const targetModel = modelsRef.current.find((x) => x.id === id) ?? modelService.findModel(id);
       if (!targetModel || !targetModel.requiresDownload) return;
 
       setErrors(({ [id]: _removed, ...rest }) => rest);
@@ -176,19 +178,21 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
         .catch((e: Error) => setErrors((er) => ({ ...er, [id]: e.message })))
         .finally(() => setProgress(({ [id]: _removed, ...rest }) => rest));
     },
-    [models, loadLlama, applySttSelection]
+    [loadLlama, applySttSelection]
   );
 
   const remove = useCallback(
     (id: string) => {
-      const targetModel = models.find((x) => x.id === id);
+      const targetModel = modelsRef.current.find((x) => x.id === id) ?? modelService.findModel(id);
       if (!targetModel || !targetModel.requiresDownload) return;
 
-      modelService.delete(id);
+      void modelService.delete(id);
       setInstalled((cur) => {
         const next = cur.filter((x) => x !== id);
         if (selectedLlmId === id) {
-          const nextLlm = next.find((x) => models.find((m) => m.id === x)?.type === "llm") ?? null;
+          const nextLlm =
+            next.find((x) => (modelsRef.current.find((m) => m.id === x) ?? modelService.findModel(x))?.type === "llm") ??
+            null;
           setSelectedLlmId(nextLlm);
           modelService.saveState({ installed: next, selectedLlm: nextLlm });
           loadLlama(nextLlm);
@@ -201,12 +205,12 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
         return next;
       });
     },
-    [models, selectedLlmId, selectedSttId, loadLlama, applySttSelection]
+    [selectedLlmId, selectedSttId, loadLlama, applySttSelection]
   );
 
   const stateOf = useCallback(
     (id: string): ModelState => {
-      const m = models.find((x) => x.id === id);
+      const m = modelsRef.current.find((x) => x.id === id) ?? modelService.findModel(id);
       if (!m) return "unavailable";
       if (!m.requiresDownload) return "installed";
       if (progress[id] !== undefined) return "downloading";
@@ -214,31 +218,53 @@ export function ModelsProvider({ children }: { children: ReactNode }) {
       if (installed.includes(id)) return "installed";
       return "available";
     },
-    [models, progress, errors, installed]
+    [progress, errors, installed]
   );
 
-  const selectedLlm = models.find((m) => m.id === selectedLlmId) ?? null;
-  const selectedStt = models.find((m) => m.id === selectedSttId) ?? null;
+  const llmModels = useMemo(() => models.filter((m) => m.type === "llm"), [models]);
+  const sttModels = useMemo(() => models.filter((m) => m.type === "stt"), [models]);
+  const selectedLlm = useMemo(() => models.find((m) => m.id === selectedLlmId) ?? null, [models, selectedLlmId]);
+  const selectedStt = useMemo(() => models.find((m) => m.id === selectedSttId) ?? null, [models, selectedSttId]);
 
-  const value: Ctx = {
-    models,
-    llmModels: models.filter((m) => m.type === "llm"),
-    sttModels: models.filter((m) => m.type === "stt"),
-    installed,
-    selectedLlm,
-    selectedStt,
-    selected: selectedLlm,
-    progress,
-    errors,
-    stateOf,
-    download,
-    remove,
-    select,
-    selectLlm,
-    selectStt,
-    refreshCatalogue,
-    discover,
-  };
+  const value = useMemo<Ctx>(
+    () => ({
+      models,
+      llmModels,
+      sttModels,
+      installed,
+      selectedLlm,
+      selectedStt,
+      selected: selectedLlm,
+      progress,
+      errors,
+      stateOf,
+      download,
+      remove,
+      select,
+      selectLlm,
+      selectStt,
+      refreshCatalogue,
+      discover,
+    }),
+    [
+      models,
+      llmModels,
+      sttModels,
+      installed,
+      selectedLlm,
+      selectedStt,
+      progress,
+      errors,
+      stateOf,
+      download,
+      remove,
+      select,
+      selectLlm,
+      selectStt,
+      refreshCatalogue,
+      discover,
+    ]
+  );
 
   return <ModelsContext.Provider value={value}>{children}</ModelsContext.Provider>;
 }

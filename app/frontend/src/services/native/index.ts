@@ -88,9 +88,9 @@ export interface LiveAudioStreamModule {
     audioSource?: number;
     bufferSize?: number;
     wavFile: string;
-  }): void;
+  }): Promise<void> | void;
   start(): void;
-  stop(): Promise<string>;
+  stop(): Promise<string | void>;
   on(event: "data", cb: (base64Chunk: string) => void): void;
 }
 

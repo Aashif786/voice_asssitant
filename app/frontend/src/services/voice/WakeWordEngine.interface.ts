@@ -1,4 +1,4 @@
-export type WakeWordStatus = "not_installed" | "stopped" | "listening" | "error";
+export type WakeWordStatus = "not_installed" | "stopped" | "listening" | "paused" | "error";
 
 export interface WakeWordConfig {
   phrase: string;
@@ -12,5 +12,7 @@ export interface WakeWordEngine {
   isAvailable(): boolean;
   start(config: WakeWordConfig): Promise<{ ok: boolean; reason?: string }>;
   stop(): Promise<void>;
+  pause?(): Promise<void>;
+  resume?(): Promise<void>;
   onDetected(cb: () => void): () => void;
 }

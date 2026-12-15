@@ -15,7 +15,7 @@ import { contextManager } from "./ContextManager";
 import { ActionValidator } from "./ActionValidator";
 import { TaskPlanner } from "./TaskPlanner";
 
-const ORCHESTRATOR_TIMEOUT_MS = 60000; // 60s maximum execution guard (allows on-device inference)
+const ORCHESTRATOR_TIMEOUT_MS = 75000; // 75s maximum execution guard (allows cold GGUF init + capped generation)
 
 /**
  * Intelligent, context-aware on-device agent orchestrator:
@@ -127,7 +127,7 @@ class OnDeviceAgentOrchestrator implements AgentOrchestrator {
       }
 
       // 1. Maintain short-term conversational context & resolve co-references
-      contextManager.updateFromHistory(history);
+      contextManager.updateFromHistory(history.slice(-12));
       const { resolvedText } = contextManager.resolveCoReferences(text);
 
       // 2. Multi-step task planner
@@ -216,16 +216,16 @@ class OnDeviceAgentOrchestrator implements AgentOrchestrator {
       return { text: replyText, tool: null };
     })();
 
-    const timeoutPromise = new Promise<AgentReply>((resolve) =>
-      setTimeout(
-        () =>
-          resolve({
-            text: "Request processing timed out. Please try asking again or check your model configuration.",
-            tool: null,
-          }),
-        ORCHESTRATOR_TIMEOUT_MS
-      )
-    );
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<AgentReply>((resolve) => {
+      timeoutId = setTimeout(() => {
+        void onDeviceLlama.stop();
+        resolve({
+          text: "Request processing timed out. Please try asking again or check your model configuration.",
+          tool: null,
+        });
+      }, ORCHESTRATOR_TIMEOUT_MS);
+    });
 
     try {
       return await Promise.race([executionPromise, timeoutPromise]);
@@ -237,6 +237,8 @@ class OnDeviceAgentOrchestrator implements AgentOrchestrator {
         text: fallback.text,
         tool: null,
       };
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
     }
   }
 
@@ -269,7 +271,7 @@ class OnDeviceAgentOrchestrator implements AgentOrchestrator {
           method: "POST",
           body: JSON.stringify({
             text,
-            history,
+            history: history.slice(-12),
             model: selectedLlmId,
             temperature: settings.temperature,
             context_length: settings.contextLength,

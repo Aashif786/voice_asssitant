@@ -14,7 +14,6 @@ export interface Settings {
   voice: string;
   speechRate: number;
   autoPlayback: boolean;
-  audioRetention: "never" | "session";
   conversationRetention: "forever" | "30d" | "7d";
   temperature: number;
   contextLength: number;
@@ -35,7 +34,6 @@ export const DEFAULT_SETTINGS: Settings = {
   voice: "Aria · neutral",
   speechRate: 1,
   autoPlayback: true,
-  audioRetention: "never",
   conversationRetention: "forever",
   temperature: 0.7,
   contextLength: 2048,

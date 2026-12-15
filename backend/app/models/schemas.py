@@ -62,6 +62,7 @@ class ModelInfo(BaseModel):
     isDownloaded: bool = False
     filePath: Optional[str] = None
     downloadUrl: Optional[str] = None
+    capabilities: List[str] = Field(default_factory=list)
 
 class CustomModelRequest(BaseModel):
     id: str = Field(..., pattern=r"^[a-zA-Z0-9._-]+$")

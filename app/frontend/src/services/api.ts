@@ -13,6 +13,7 @@ import { Platform } from "react-native";
 
 let cachedActiveUrl: string | null = null;
 let lastCheckTimestamp = 0;
+let inFlightProbe: Promise<string | null> | null = null;
 const CACHE_TTL_MS = 25000;
 
 export function getBackendCandidates(): string[] {
@@ -52,61 +53,76 @@ export function getBackendCandidates(): string[] {
 }
 
 async function probeCandidate(url: string, timeoutMs = 1200): Promise<boolean> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     const clean = url.replace(/\/$/, "");
     const res = await fetch(`${clean}/api/health`, {
       method: "GET",
       signal: ctrl.signal,
       headers: { Accept: "application/json" },
     });
-    clearTimeout(timer);
     return res.ok;
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
 /**
  * Probes candidates and returns the first healthy backend URL.
+ * Caches both positive and negative results for CACHE_TTL_MS so offline calls don't re-probe.
  */
 export async function getActiveBackendUrl(forceProbe = false): Promise<string | null> {
   const now = Date.now();
-  if (!forceProbe && cachedActiveUrl && now - lastCheckTimestamp < CACHE_TTL_MS) {
+  if (!forceProbe && lastCheckTimestamp > 0 && now - lastCheckTimestamp < CACHE_TTL_MS) {
     return cachedActiveUrl;
   }
 
-  // Probe candidates concurrently
-  const candidates = getBackendCandidates();
-
-  // If we already have a cached one, check it first quickly
-  if (cachedActiveUrl && (await probeCandidate(cachedActiveUrl, 1000))) {
-    lastCheckTimestamp = now;
-    return cachedActiveUrl;
+  if (!forceProbe && inFlightProbe) {
+    return inFlightProbe;
   }
 
-  // Probe all candidates in parallel
-  const probePromises = candidates.map(async (url) => {
-    const ok = await probeCandidate(url, 1500);
-    return { url, ok };
+  const probePromise = (async () => {
+    const candidates = getBackendCandidates();
+
+    // If we already have a cached one, check it first quickly
+    if (cachedActiveUrl && (await probeCandidate(cachedActiveUrl, 1000))) {
+      lastCheckTimestamp = Date.now();
+      isBackendOnline = true;
+      return cachedActiveUrl;
+    }
+
+    // Probe all candidates in parallel
+    const probePromises = candidates.map(async (url) => {
+      const ok = await probeCandidate(url, 1500);
+      return { url, ok };
+    });
+
+    const results = await Promise.all(probePromises);
+    const working = results.find((r) => r.ok);
+
+    if (working) {
+      cachedActiveUrl = working.url;
+      lastCheckTimestamp = Date.now();
+      isBackendOnline = true;
+      return working.url;
+    }
+
+    // If none responded to /api/health, mark backend as offline and cache negative result
+    isBackendOnline = false;
+    cachedActiveUrl = null;
+    lastCheckTimestamp = Date.now();
+    return null;
+  })().finally(() => {
+    if (inFlightProbe === probePromise) {
+      inFlightProbe = null;
+    }
   });
 
-  const results = await Promise.all(probePromises);
-  const working = results.find((r) => r.ok);
-
-  if (working) {
-    cachedActiveUrl = working.url;
-    lastCheckTimestamp = now;
-    isBackendOnline = true;
-    return working.url;
-  }
-
-  // If none responded to /api/health, mark backend as offline
-  isBackendOnline = false;
-  cachedActiveUrl = null;
-  lastCheckTimestamp = now;
-  return null;
+  inFlightProbe = probePromise;
+  return probePromise;
 }
 
 let isBackendOnline = false;
@@ -167,9 +183,9 @@ export async function apiRequest<T = any>(
     // Failover: Try alternative candidate immediately before giving up
     const altCandidates = getBackendCandidates().filter((c) => c !== baseUrl);
     for (const alt of altCandidates) {
+      const altCtrl = new AbortController();
+      const altTimer = setTimeout(() => altCtrl.abort(), 3000);
       try {
-        const altCtrl = new AbortController();
-        const altTimer = setTimeout(() => altCtrl.abort(), 3000);
         const altRes = await fetch(makeUrl(alt), {
           ...options,
           signal: altCtrl.signal,
@@ -179,16 +195,18 @@ export async function apiRequest<T = any>(
             ...(options.headers || {}),
           },
         });
-        clearTimeout(altTimer);
 
         if (altRes.ok) {
           cachedActiveUrl = alt;
+          isBackendOnline = true;
           lastCheckTimestamp = Date.now();
           const json = await altRes.json();
           return { data: json as T, error: null };
         }
       } catch {
         /* try next candidate */
+      } finally {
+        clearTimeout(altTimer);
       }
     }
 

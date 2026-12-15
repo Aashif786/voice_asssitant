@@ -15,6 +15,8 @@ export function getDatabase(): Promise<SQLite.SQLiteDatabase> | null {
       const d = await SQLite.openDatabaseAsync("assistant.db");
       await d.execAsync(`
         PRAGMA journal_mode = WAL;
+        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
 
         CREATE TABLE IF NOT EXISTS conversations (
           id TEXT PRIMARY KEY NOT NULL,

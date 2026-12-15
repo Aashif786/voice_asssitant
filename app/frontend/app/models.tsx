@@ -1,89 +1,187 @@
-import { useState } from "react";
-import { ActivityIndicator, FlatList, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { useLocalSearchParams } from "expo-router";
+import { useCallback, useMemo, useState } from "react";
+import {
+  ActivityIndicator,
+  FlatList,
+  LayoutAnimation,
+  Pressable,
+  ScrollView,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { Icon } from "@/src/components/common/Icon";
 import { CircleButton, ScreenHeader } from "@/src/components/common/ScreenHeader";
 import { ModelRow } from "@/src/components/models/ModelRow";
-import { Icon } from "@/src/components/common/Icon";
-import { modelService } from "@/src/services/models/ModelService";
+import {
+  filterModels,
+  modelService,
+  type DiscoverFilters,
+  type ModelType,
+  type QuantFilter,
+  type SizeRangeFilter,
+  type SpecFilter,
+} from "@/src/services/models/ModelService";
 import { useModels } from "@/src/store/models";
 import { makeStyles, useTheme } from "@/src/theme";
-import { formatGB } from "@/src/utils/format";
+import { formatSize } from "@/src/utils/format";
 
 type TabKey = "llm" | "stt" | "installed";
-type FilterKey = "All" | "Local" | "Cloud" | "No Download" | "Fast (<1B)" | "Multilingual";
+type TypeFilter = "all" | ModelType;
 
-const FILTER_CHIPS: FilterKey[] = ["All", "Local", "Cloud", "No Download", "Fast (<1B)", "Multilingual"];
+const PROVIDER_OPTIONS = [
+  "All",
+  "Alibaba (Qwen)",
+  "DeepSeek",
+  "Meta",
+  "Microsoft",
+  "Google",
+  "Hugging Face",
+  "OpenAI / Whisper",
+  "System / Cloud",
+] as const;
+
+const SIZE_OPTIONS: { key: SizeRangeFilter; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "lt500mb", label: "< 500 MB" },
+  { key: "500mb_2gb", label: "500 MB – 2 GB" },
+  { key: "gt2gb", label: "> 2 GB" },
+  { key: "none", label: "No Download" },
+];
+
+const SPEC_OPTIONS: { key: SpecFilter; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "fast", label: "Fast (<1.5B)" },
+  { key: "reasoning", label: "Reasoning" },
+  { key: "multilingual", label: "Multilingual" },
+  { key: "local", label: "Local Only" },
+];
+
+const QUANT_OPTIONS: { key: QuantFilter; label: string }[] = [
+  { key: "all", label: "All" },
+  { key: "Q4", label: "Q4" },
+  { key: "Q8", label: "Q8" },
+  { key: "FP16", label: "FP16" },
+];
+
+function resolveInitialTab(tabParam?: string): TabKey {
+  if (tabParam === "stt" || tabParam === "installed" || tabParam === "llm") return tabParam;
+  return "llm";
+}
 
 export default function ModelsScreen() {
   const s = useStyles();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const m = useModels();
-  const [tab, setTab] = useState<TabKey>("llm");
-  const [search, setSearch] = useState("");
-  const [filter, setFilter] = useState<FilterKey>("All");
-  const [isDiscovering, setIsDiscovering] = useState(false);
-  const [discoveredCount, setDiscoveredCount] = useState<number | null>(null);
+  const { tab: tabParam } = useLocalSearchParams<{ tab?: string }>();
 
-  const baseData =
-    tab === "llm"
-      ? m.llmModels
-      : tab === "stt"
-      ? m.sttModels
-      : m.models.filter((x) => m.installed.includes(x.id));
-
-  // Apply search filter
-  const searchFiltered = baseData.filter(
-    (x) =>
-      !search ||
-      x.name.toLowerCase().includes(search.toLowerCase()) ||
-      x.family.toLowerCase().includes(search.toLowerCase()) ||
-      x.provider.toLowerCase().includes(search.toLowerCase())
+  const [tabState, setTabState] = useState<{ param?: string; value: TabKey }>(() => ({
+    param: tabParam,
+    value: resolveInitialTab(tabParam),
+  }));
+  const tab: TabKey = tabState.param === tabParam ? tabState.value : resolveInitialTab(tabParam);
+  const setTab = useCallback(
+    (next: TabKey) => setTabState({ param: tabParam, value: next }),
+    [tabParam]
   );
+  const [search, setSearch] = useState("");
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
+  const [provider, setProvider] = useState<string>("All");
+  const [customAuthor, setCustomAuthor] = useState("");
+  const [sizeRange, setSizeRange] = useState<SizeRangeFilter>("all");
+  const [spec, setSpec] = useState<SpecFilter>("all");
+  const [quantization, setQuantization] = useState<QuantFilter>("all");
+  const [filtersOpen, setFiltersOpen] = useState(false);
 
-  // Apply chip filter
-  const data = searchFiltered.filter((x) => {
-    switch (filter) {
-      case "Local":
-        return x.execution === "local";
-      case "Cloud":
-        return x.execution === "cloud" || x.execution === "system";
-      case "No Download":
-        return !x.requiresDownload;
-      case "Fast (<1B)":
-        return x.params.includes("M") || x.params === "Built-in" || x.params === "Cloud/LAN" || x.params === "1B";
-      case "Multilingual":
-        return x.languages.length > 1 || x.languages.some((l) => l.includes("+"));
-      default:
-        return true;
-    }
-  });
+  const [isDiscovering, setIsDiscovering] = useState(false);
+  const [discoverStatus, setDiscoverStatus] = useState<{ count?: number; error?: string } | null>(null);
 
-  const used = m.models
-    .filter((x) => m.installed.includes(x.id) && x.requiresDownload)
-    .reduce((a, x) => a + x.sizeBytes, 0);
+  const activeProvider = customAuthor.trim() || (provider === "All" ? "all" : provider);
+  const effectiveType: TypeFilter = tab === "installed" ? typeFilter : tab;
+
+  const activeFilterCount =
+    (activeProvider !== "all" ? 1 : 0) +
+    (sizeRange !== "all" ? 1 : 0) +
+    (spec !== "all" ? 1 : 0) +
+    (quantization !== "all" ? 1 : 0) +
+    (tab === "installed" && typeFilter !== "all" ? 1 : 0);
+
+  const data = useMemo(() => {
+    const base =
+      tab === "installed"
+        ? m.models.filter((x) => m.installed.includes(x.id))
+        : tab === "stt"
+        ? m.sttModels
+        : m.llmModels;
+
+    return filterModels(base, {
+      query: search,
+      type: tab === "installed" ? typeFilter : "all",
+      provider: activeProvider,
+      sizeRange,
+      quantization,
+      spec,
+    });
+  }, [m.models, m.installed, m.llmModels, m.sttModels, tab, typeFilter, search, activeProvider, sizeRange, quantization, spec]);
+
+  const used = useMemo(
+    () =>
+      m.models
+        .filter((x) => m.installed.includes(x.id) && x.requiresDownload)
+        .reduce((a, x) => a + x.sizeBytes, 0),
+    [m.models, m.installed]
+  );
   const free = modelService.availableBytes();
+
+  const resetFilters = () => {
+    setTypeFilter("all");
+    setProvider("All");
+    setCustomAuthor("");
+    setSizeRange("all");
+    setSpec("all");
+    setQuantization("all");
+  };
+
+  const toggleFilters = () => {
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setFiltersOpen((v) => !v);
+  };
+
+  const handleSelectType = (nextType: TypeFilter) => {
+    if (tab === "installed") {
+      setTypeFilter(nextType);
+    } else if (nextType === "llm" || nextType === "stt") {
+      setTab(nextType);
+      setDiscoverStatus(null);
+    } else {
+      setTypeFilter("all");
+    }
+  };
 
   const handleDiscover = async () => {
     setIsDiscovering(true);
-    setDiscoveredCount(null);
+    setDiscoverStatus(null);
     try {
-      const q = search.trim() || (tab === "stt" ? "whisper" : "gguf");
-      const targetType = tab === "stt" ? "stt" : "llm";
-      const results = await m.discover(q, targetType);
-      setDiscoveredCount(results.length);
+      const filters: DiscoverFilters = {
+        query: search.trim() || (effectiveType === "stt" ? "whisper" : "gguf"),
+        type: effectiveType,
+        provider: activeProvider,
+        sizeRange,
+        quantization,
+        spec,
+        limit: 25,
+      };
+      const results = await m.discover(filters);
+      setDiscoverStatus({ count: results.length });
+    } catch (err: any) {
+      setDiscoverStatus({ error: err?.message || "Failed to fetch models from provider" });
     } finally {
       setIsDiscovering(false);
     }
   };
-
-  const deviceSuggestion =
-    tab === "llm"
-      ? "✓ Qwen 2.5 0.5B / DeepSeek R1 1.5B — fast, private, instant offline reasoning"
-      : tab === "stt"
-      ? "✓ System Speech Recognizer / Whisper Base — private, zero lag"
-      : null;
 
   return (
     <View style={s.root}>
@@ -102,201 +200,289 @@ export default function ModelsScreen() {
         data={data}
         keyExtractor={(x) => x.id}
         contentContainerStyle={s.list}
+        keyboardShouldPersistTaps="handled"
         ListHeaderComponent={
-          <View>
-            <Text style={s.h1}>Frontier AI,</Text>
-            <Text style={[s.h1, s.h1Accent]}>Your rules.</Text>
-            <Text style={s.lead}>
-              Configure your reasoning and speech-to-text models dynamically. Fetch frontier models from providers with no fixed limits.
-            </Text>
-
-            {/* Active Selections Summary Card */}
-            <View style={s.statusCard}>
-              <View style={s.statusRow}>
-                <View style={[s.statusIcon, { backgroundColor: colors.surfaceTertiary }]}>
-                  <Icon name="chatbubble-ellipses" size={16} color={colors.accent} />
-                </View>
-                <View style={s.statusTextWrap}>
-                  <Text style={s.statusLabel}>Active LLM Engine</Text>
-                  <Text style={s.statusValue} numberOfLines={1}>
-                    {m.selectedLlm?.name ?? "None configured (Offline rules only)"}
-                  </Text>
-                </View>
+          <View style={s.headerSection}>
+            {/* Compact Active Selection Bar */}
+            <View style={s.activeBar}>
+              <View style={s.activeRow}>
+                <Text style={s.activeLabel}>Active LLM</Text>
+                <Text style={s.activeValue} numberOfLines={1}>
+                  {m.selectedLlm?.name ?? "None selected"}
+                </Text>
               </View>
-
-              <View style={s.divider} />
-
-              <View style={s.statusRow}>
-                <View style={[s.statusIcon, { backgroundColor: colors.surfaceTertiary }]}>
-                  <Icon name="mic" size={16} color={m.selectedStt ? colors.success : colors.warning} />
-                </View>
-                <View style={s.statusTextWrap}>
-                  <Text style={s.statusLabel}>Active Speech-to-Text (STT)</Text>
-                  <Text
-                    style={[s.statusValue, !m.selectedStt && { color: colors.warning }]}
-                    numberOfLines={1}
-                  >
-                    {m.selectedStt?.name ?? "No STT configured (Voice disabled)"}
-                  </Text>
-                </View>
+              <View style={s.activeDivider} />
+              <View style={s.activeRow}>
+                <Text style={s.activeLabel}>Active STT</Text>
+                <Text style={s.activeValue} numberOfLines={1}>
+                  {m.selectedStt?.name ?? "None selected"}
+                </Text>
               </View>
             </View>
 
-            <View style={s.notice} testID="models-sample-notice">
-              <Text style={s.noticeText}>
-                Models operate privately and transparently. Dynamically discover any model from Hugging Face or provider endpoints below.
-              </Text>
-            </View>
-
-            {/* Segment tabs */}
+            {/* Clean Segmented Tabs */}
             <View style={s.seg}>
               {(
                 [
-                  { key: "llm", label: `LLM Reasoning (${m.llmModels.length})` },
-                  { key: "stt", label: `Speech-to-Text (${m.sttModels.length})` },
+                  { key: "llm", label: `LLM (${m.llmModels.length})` },
+                  { key: "stt", label: `STT (${m.sttModels.length})` },
                   { key: "installed", label: `Installed (${m.installed.length})` },
                 ] as const
-              ).map(({ key, label }) => (
-                <Pressable
-                  key={key}
-                  onPress={() => { setTab(key); setFilter("All"); setSearch(""); setDiscoveredCount(null); }}
-                  style={[s.segBtn, tab === key && s.segActive]}
-                  testID={`models-tab-${key}`}
-                >
-                  <Text style={[s.segText, tab === key && s.segTextActive]}>{label}</Text>
-                </Pressable>
-              ))}
+              ).map(({ key, label }) => {
+                const active = tab === key;
+                return (
+                  <Pressable
+                    key={key}
+                    onPress={() => {
+                      setTab(key);
+                      setDiscoverStatus(null);
+                    }}
+                    style={[s.segBtn, active && s.segActive]}
+                    testID={`models-tab-${key}`}
+                  >
+                    <Text style={[s.segText, active && s.segTextActive]}>{label}</Text>
+                  </Pressable>
+                );
+              })}
             </View>
 
-            {/* Device suggestion banner */}
-            {deviceSuggestion && (
-              <View style={s.deviceSuggestion}>
-                <Text style={s.deviceSuggestionTitle}>⭐ Suggested for your system</Text>
-                <Text style={s.deviceSuggestionText}>{deviceSuggestion}</Text>
+            {/* Search & Action Row */}
+            <View style={s.searchRow}>
+              <View style={s.searchInputWrap}>
+                <Icon name="search" size={16} color={colors.onSurfaceTertiary} />
+                <TextInput
+                  style={s.searchInput}
+                  placeholder="Search models, specs, providers…"
+                  placeholderTextColor={colors.onSurfaceTertiary}
+                  value={search}
+                  onChangeText={setSearch}
+                  returnKeyType="search"
+                  onSubmitEditing={handleDiscover}
+                />
+                {search.length > 0 && (
+                  <Pressable onPress={() => setSearch("")} hitSlop={8} accessibilityLabel="Clear search">
+                    <Icon name="close-circle" size={16} color={colors.onSurfaceTertiary} />
+                  </Pressable>
+                )}
               </View>
-            )}
 
-            {/* Search and Dynamic Discovery Bar */}
-            <View style={s.searchWrap}>
-              <TextInput
-                style={s.searchBar}
-                placeholder="Search or enter model keyword (e.g. deepseek, qwen, whisper, mistral)…"
-                placeholderTextColor={colors.onSurfaceTertiary}
-                value={search}
-                onChangeText={setSearch}
-              />
               <Pressable
-                style={[s.discoverBtn, isDiscovering && { opacity: 0.7 }]}
+                onPress={toggleFilters}
+                style={[s.filterToggleBtn, (filtersOpen || activeFilterCount > 0) && s.filterToggleBtnActive]}
+                accessibilityLabel="Toggle filters"
+              >
+                <Icon
+                  name="options-outline"
+                  size={16}
+                  color={filtersOpen || activeFilterCount > 0 ? colors.onSurfaceInverse : colors.onSurfaceSecondary}
+                />
+                <Text
+                  style={[
+                    s.filterToggleText,
+                    (filtersOpen || activeFilterCount > 0) && s.filterToggleTextActive,
+                  ]}
+                >
+                  {activeFilterCount > 0 ? `Filters (${activeFilterCount})` : "Filters"}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                style={[s.fetchBtn, isDiscovering && { opacity: 0.65 }]}
                 onPress={handleDiscover}
                 disabled={isDiscovering}
+                accessibilityLabel="Fetch from Hugging Face"
               >
                 {isDiscovering ? (
-                  <ActivityIndicator size="small" color="#fff" />
+                  <ActivityIndicator size="small" color={colors.onSurfaceInverse} />
                 ) : (
-                  <>
-                    <Icon name="search" size={14} color="#fff" />
-                    <Text style={s.discoverBtnText}>Fetch from Providers</Text>
-                  </>
+                  <Text style={s.fetchBtnText}>Fetch HF</Text>
                 )}
               </Pressable>
             </View>
 
-            {discoveredCount !== null && (
-              <View style={s.discoverFeedback}>
-                <Text style={s.discoverFeedbackText}>
-                  ✨ Discovered {discoveredCount} frontier models from providers.
+            {/* Collapsible Filters Panel */}
+            {filtersOpen && (
+              <View style={s.filtersPanel}>
+                {/* Type */}
+                <View style={s.filterGroup}>
+                  <Text style={s.filterGroupLabel}>Type</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillRow} keyboardShouldPersistTaps="handled">
+                    {(["all", "llm", "stt"] as const).map((t) => {
+                      const selected =
+                        tab === "installed" ? typeFilter === t : t === tab;
+                      return (
+                        <Pressable
+                          key={t}
+                          onPress={() => handleSelectType(t)}
+                          style={[s.pill, selected && s.pillActive]}
+                        >
+                          <Text style={[s.pillText, selected && s.pillTextActive]}>
+                            {t === "all" ? "All" : t.toUpperCase()}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+
+                {/* Provider / Author */}
+                <View style={s.filterGroup}>
+                  <Text style={s.filterGroupLabel}>Provider / Author</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillRow} keyboardShouldPersistTaps="handled">
+                    {PROVIDER_OPTIONS.map((p) => {
+                      const selected = !customAuthor.trim() && provider === p;
+                      return (
+                        <Pressable
+                          key={p}
+                          onPress={() => {
+                            setCustomAuthor("");
+                            setProvider(p);
+                          }}
+                          style={[s.pill, selected && s.pillActive]}
+                        >
+                          <Text style={[s.pillText, selected && s.pillTextActive]}>{p}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                  <TextInput
+                    style={s.authorInput}
+                    placeholder="Or enter Hugging Face author handle (e.g. bartowski)"
+                    placeholderTextColor={colors.muted}
+                    value={customAuthor}
+                    onChangeText={setCustomAuthor}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                  />
+                </View>
+
+                {/* Size Range */}
+                <View style={s.filterGroup}>
+                  <Text style={s.filterGroupLabel}>Size Range</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillRow} keyboardShouldPersistTaps="handled">
+                    {SIZE_OPTIONS.map(({ key, label }) => {
+                      const selected = sizeRange === key;
+                      return (
+                        <Pressable
+                          key={key}
+                          onPress={() => setSizeRange(key)}
+                          style={[s.pill, selected && s.pillActive]}
+                        >
+                          <Text style={[s.pillText, selected && s.pillTextActive]}>{label}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+
+                {/* Specs & Capabilities */}
+                <View style={s.filterGroup}>
+                  <Text style={s.filterGroupLabel}>Specs & Capabilities</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillRow} keyboardShouldPersistTaps="handled">
+                    {SPEC_OPTIONS.map(({ key, label }) => {
+                      const selected = spec === key;
+                      return (
+                        <Pressable
+                          key={key}
+                          onPress={() => setSpec(key)}
+                          style={[s.pill, selected && s.pillActive]}
+                        >
+                          <Text style={[s.pillText, selected && s.pillTextActive]}>{label}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+
+                {/* Quantization */}
+                <View style={s.filterGroup}>
+                  <Text style={s.filterGroupLabel}>Quantization</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.pillRow} keyboardShouldPersistTaps="handled">
+                    {QUANT_OPTIONS.map(({ key, label }) => {
+                      const selected = quantization === key;
+                      return (
+                        <Pressable
+                          key={key}
+                          onPress={() => setQuantization(key)}
+                          style={[s.pill, selected && s.pillActive]}
+                        >
+                          <Text style={[s.pillText, selected && s.pillTextActive]}>{label}</Text>
+                        </Pressable>
+                      );
+                    })}
+                  </ScrollView>
+                </View>
+
+                {activeFilterCount > 0 && (
+                  <Pressable onPress={resetFilters} style={s.resetBtn}>
+                    <Text style={s.resetBtnText}>Reset filters</Text>
+                  </Pressable>
+                )}
+              </View>
+            )}
+
+            {/* Honest Discovery Feedback */}
+            {discoverStatus && (
+              <View
+                style={[
+                  s.feedbackBar,
+                  discoverStatus.error ? { borderLeftColor: colors.error } : { borderLeftColor: colors.borderStrong },
+                ]}
+              >
+                <Text style={[s.feedbackText, discoverStatus.error ? { color: colors.error } : null]}>
+                  {discoverStatus.error
+                    ? discoverStatus.error
+                    : `Found ${discoverStatus.count ?? 0} matching ${discoverStatus.count === 1 ? "model" : "models"}`}
                 </Text>
               </View>
             )}
-
-            {/* Filter chips */}
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={{ gap: 8, paddingBottom: 12 }}
-              style={s.filterRow}
-            >
-              {FILTER_CHIPS.map((chip) => (
-                <Pressable
-                  key={chip}
-                  onPress={() => setFilter(chip)}
-                  style={[s.filterChip, filter === chip && s.filterChipActive]}
-                >
-                  <Text style={[s.filterChipText, filter === chip && s.filterChipTextActive]}>
-                    {chip}
-                  </Text>
-                </Pressable>
-              ))}
-            </ScrollView>
           </View>
         }
         ListEmptyComponent={
-          <View style={{ alignItems: "center", paddingVertical: 24 }}>
+          <View style={s.emptyWrap}>
             <Text style={s.empty} testID="models-empty">
               {tab === "installed"
-                ? "No downloaded models yet. Pick one from LLM Reasoning or Speech-to-Text."
-                : search || filter !== "All"
-                ? "No local matches found. Tap 'Fetch from Providers' above to discover dynamically!"
+                ? "No installed models match your current filters."
+                : search || activeFilterCount > 0
+                ? "No local matches found. Adjust filters or tap 'Fetch HF' to search Hugging Face."
                 : "No models available in this category."}
             </Text>
-            {tab !== "installed" && (
-              <Pressable style={s.discoverEmptyBtn} onPress={handleDiscover}>
-                <Icon name="cloud-download-outline" size={16} color={colors.accent} />
-                <Text style={s.discoverEmptyText}>Discover Models from Hugging Face</Text>
-              </Pressable>
-            )}
+            <View style={s.emptyActions}>
+              {activeFilterCount > 0 && (
+                <Pressable style={s.emptyActionBtn} onPress={resetFilters}>
+                  <Text style={s.emptyActionText}>Reset filters</Text>
+                </Pressable>
+              )}
+              {tab !== "installed" && (
+                <Pressable style={s.emptyActionBtn} onPress={handleDiscover}>
+                  <Icon name="cloud-download-outline" size={15} color={colors.onSurfaceSecondary} />
+                  <Text style={s.emptyActionText}>Fetch from Hugging Face</Text>
+                </Pressable>
+              )}
+            </View>
           </View>
         }
-        renderItem={({ item }) => {
-          const isSuggested =
-            (tab === "llm" && ["deepseek-r1-distill-qwen-1.5b", "qwen2.5-0.5b", "llama3.2-1b"].includes(item.id)) ||
-            (tab === "stt" && ["stt-system", "stt-whisper-base"].includes(item.id));
-
-          const chips: string[] = [];
-          if (item.provider) chips.push(`🏢 ${item.provider}`);
-          if (item.execution === "local" || item.execution === "system") chips.push("🔒 Private");
-          if (item.execution === "cloud") chips.push("📡 Network");
-          if (!item.requiresDownload) chips.push("⚡ Instant Ready");
-          else chips.push(`📥 ${formatGB(item.sizeBytes)}`);
-          if (item.languages.length > 1 || item.languages.some((l) => l.includes("+")))
-            chips.push("🌍 Multi");
-
-          return (
-            <View>
-              {isSuggested && (
-                <View style={s.suggestedBadge}>
-                  <Text style={s.suggestedText}>⭐ Suggested for your system</Text>
-                </View>
-              )}
-              <ModelRow
-                m={item}
-                state={m.stateOf(item.id)}
-                progress={m.progress[item.id]}
-                error={m.errors[item.id]}
-                selected={m.selectedLlm?.id === item.id || m.selectedStt?.id === item.id}
-                onDownload={() => m.download(item.id)}
-                onSelect={() => m.select(item.id)}
-                onDelete={() => m.remove(item.id)}
-              />
-              <View style={s.chipRow}>
-                {chips.map((c) => (
-                  <View key={c} style={s.miniChip}>
-                    <Text style={s.miniChipText}>{c}</Text>
-                  </View>
-                ))}
-              </View>
-            </View>
-          );
-        }}
+        renderItem={({ item }) => (
+          <ModelRow
+            m={item}
+            state={m.stateOf(item.id)}
+            progress={m.progress[item.id]}
+            error={m.errors[item.id]}
+            selected={m.selectedLlm?.id === item.id || m.selectedStt?.id === item.id}
+            onDownload={() => m.download(item.id)}
+            onSelect={() => m.select(item.id)}
+            onDelete={() => m.remove(item.id)}
+          />
+        )}
       />
       <View style={[s.footer, { paddingBottom: insets.bottom + 12 }]}>
         <View style={s.storage} testID="models-storage">
           <Text style={s.storageText}>
-            Downloaded: <Text style={s.bold}>{formatGB(used)}</Text>
+            Downloaded: <Text style={s.bold}>{formatSize(used)}</Text>
           </Text>
-          <View style={s.dot} />
+          <View style={s.storageDivider} />
           <Text style={s.storageText}>
-            <Text style={s.bold}>{free ? formatGB(free) : "n/a"}</Text> available
+            <Text style={s.bold}>{free ? formatSize(free) : "n/a"}</Text> available
           </Text>
         </View>
       </View>
@@ -306,165 +492,222 @@ export default function ModelsScreen() {
 
 const useStyles = makeStyles((c) => ({
   root: { flex: 1, backgroundColor: c.surface },
-  list: { paddingHorizontal: 20, paddingBottom: 16 },
-  h1: { color: c.onSurface, fontSize: 36, fontWeight: "800", letterSpacing: -1.2, lineHeight: 40 },
-  h1Accent: { color: c.accent },
-  lead: { color: c.onSurfaceTertiary, fontSize: 15, lineHeight: 22, marginTop: 10 },
-  statusCard: {
+  list: { paddingHorizontal: 16, paddingBottom: 16 },
+  headerSection: { gap: 10, paddingBottom: 10 },
+  activeBar: {
     backgroundColor: c.surfaceSecondary,
-    borderRadius: 18,
+    borderRadius: 12,
     borderWidth: 1,
     borderColor: c.border,
-    padding: 14,
-    marginTop: 16,
-    gap: 10,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    gap: 8,
   },
-  statusRow: { flexDirection: "row", alignItems: "center", gap: 12 },
-  statusIcon: { width: 36, height: 36, borderRadius: 10, alignItems: "center", justifyContent: "center" },
-  statusTextWrap: { flex: 1 },
-  statusLabel: { color: c.onSurfaceTertiary, fontSize: 11.5, textTransform: "uppercase", fontWeight: "700" },
-  statusValue: { color: c.onSurface, fontSize: 15, fontWeight: "600", marginTop: 1 },
-  divider: { height: 1, backgroundColor: c.border },
-  notice: { marginTop: 14, borderLeftWidth: 2, borderLeftColor: c.warning, paddingLeft: 10 },
-  noticeText: { color: c.muted, fontSize: 12.5, lineHeight: 18 },
+  activeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  activeLabel: {
+    color: c.onSurfaceTertiary,
+    fontSize: 12,
+    fontWeight: "600",
+    textTransform: "uppercase",
+    letterSpacing: 0.3,
+  },
+  activeValue: {
+    flex: 1,
+    textAlign: "right",
+    color: c.onSurface,
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+  activeDivider: { height: 1, backgroundColor: c.divider },
   seg: {
     flexDirection: "row",
     backgroundColor: c.surfaceSecondary,
-    borderRadius: 14,
-    padding: 4,
-    marginTop: 18,
-    marginBottom: 16,
+    borderRadius: 10,
+    padding: 3,
     borderWidth: 1,
     borderColor: c.border,
   },
-  segBtn: { flex: 1, height: 38, borderRadius: 10, alignItems: "center", justifyContent: "center" },
-  segActive: { backgroundColor: c.accent },
-  segText: { color: c.onSurfaceTertiary, fontWeight: "700", fontSize: 12 },
-  segTextActive: { color: c.onInfo },
-  empty: { color: c.muted, textAlign: "center", marginTop: 10 },
-  footer: { paddingHorizontal: 20, paddingTop: 8 },
+  segBtn: {
+    flex: 1,
+    height: 36,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  segActive: { backgroundColor: c.surfaceInverse },
+  segText: { color: c.onSurfaceTertiary, fontWeight: "600", fontSize: 12.5 },
+  segTextActive: { color: c.onSurfaceInverse },
+  searchRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  searchInputWrap: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: c.surfaceSecondary,
+    borderWidth: 1,
+    borderColor: c.border,
+    paddingHorizontal: 10,
+  },
+  searchInput: {
+    flex: 1,
+    color: c.onSurface,
+    fontSize: 13.5,
+    paddingVertical: 0,
+  },
+  filterToggleBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    height: 40,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: c.surfaceSecondary,
+    borderWidth: 1,
+    borderColor: c.border,
+  },
+  filterToggleBtnActive: {
+    backgroundColor: c.surfaceInverse,
+    borderColor: c.surfaceInverse,
+  },
+  filterToggleText: {
+    color: c.onSurfaceSecondary,
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  filterToggleTextActive: {
+    color: c.onSurfaceInverse,
+  },
+  fetchBtn: {
+    height: 40,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: c.surfaceInverse,
+    alignItems: "center",
+    justifyContent: "center",
+    minWidth: 74,
+  },
+  fetchBtnText: {
+    color: c.onSurfaceInverse,
+    fontSize: 12.5,
+    fontWeight: "600",
+  },
+  filtersPanel: {
+    backgroundColor: c.surfaceSecondary,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: c.border,
+    padding: 12,
+    gap: 12,
+  },
+  filterGroup: { gap: 6 },
+  filterGroupLabel: {
+    color: c.muted,
+    fontSize: 11,
+    fontWeight: "700",
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+  },
+  pillRow: { gap: 6 },
+  pill: {
+    height: 30,
+    paddingHorizontal: 11,
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: c.surfaceTertiary,
+    borderWidth: 1,
+    borderColor: c.border,
+  },
+  pillActive: {
+    backgroundColor: c.surfaceInverse,
+    borderColor: c.surfaceInverse,
+  },
+  pillText: {
+    color: c.onSurfaceSecondary,
+    fontSize: 12,
+    fontWeight: "500",
+  },
+  pillTextActive: {
+    color: c.onSurfaceInverse,
+    fontWeight: "600",
+  },
+  authorInput: {
+    height: 36,
+    borderRadius: 8,
+    backgroundColor: c.surfaceTertiary,
+    borderWidth: 1,
+    borderColor: c.border,
+    paddingHorizontal: 10,
+    color: c.onSurface,
+    fontSize: 12.5,
+  },
+  resetBtn: {
+    alignSelf: "flex-start",
+    paddingVertical: 4,
+  },
+  resetBtnText: {
+    color: c.onSurfaceSecondary,
+    fontSize: 12.5,
+    fontWeight: "600",
+    textDecorationLine: "underline",
+  },
+  feedbackBar: {
+    backgroundColor: c.surfaceSecondary,
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderWidth: 1,
+    borderColor: c.border,
+    borderLeftWidth: 3,
+  },
+  feedbackText: {
+    color: c.onSurfaceSecondary,
+    fontSize: 12.5,
+    fontWeight: "500",
+  },
+  emptyWrap: { alignItems: "center", paddingVertical: 28, gap: 12 },
+  empty: { color: c.muted, textAlign: "center", fontSize: 13.5, paddingHorizontal: 12 },
+  emptyActions: { flexDirection: "row", gap: 8, flexWrap: "wrap", justifyContent: "center" },
+  emptyActionBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: c.surfaceSecondary,
+    borderWidth: 1,
+    borderColor: c.borderStrong,
+  },
+  emptyActionText: {
+    color: c.onSurfaceSecondary,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  footer: { paddingHorizontal: 16, paddingTop: 8 },
   storage: {
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    height: 50,
-    borderRadius: 16,
-    paddingHorizontal: 18,
-    backgroundColor: c.surfaceSecondary,
-    borderWidth: 1,
-    borderColor: c.border,
-  },
-  storageText: { color: c.onSurfaceTertiary, fontSize: 14 },
-  bold: { color: c.onSurface, fontWeight: "700" },
-  dot: { width: 5, height: 5, borderRadius: 3, backgroundColor: c.accent },
-  suggestedBadge: {
-    backgroundColor: c.brandTertiary,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    alignSelf: "flex-start",
-    marginBottom: 4,
-    marginTop: 8,
-  },
-  suggestedText: { color: c.onBrandTertiary, fontSize: 11.5, fontWeight: "700" },
-  chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, paddingHorizontal: 4, paddingBottom: 10, paddingTop: 2 },
-  miniChip: {
-    backgroundColor: c.surfaceTertiary,
-    borderRadius: 10,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderWidth: 1,
-    borderColor: c.border,
-  },
-  miniChipText: { color: c.onSurfaceTertiary, fontSize: 11, fontWeight: "500" },
-  filterChip: {
-    height: 32,
-    paddingHorizontal: 14,
-    borderRadius: 16,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: c.surfaceTertiary,
-    borderWidth: 1,
-    borderColor: c.border,
-  },
-  filterChipActive: { backgroundColor: c.accent },
-  filterChipText: { color: c.onSurfaceTertiary, fontSize: 12.5, fontWeight: "600" },
-  filterChipTextActive: { color: c.onInfo },
-  filterRow: { paddingBottom: 12 },
-  searchWrap: {
-    marginBottom: 10,
-    gap: 8,
-  },
-  searchBar: {
     height: 44,
     borderRadius: 12,
-    backgroundColor: c.surfaceTertiary,
-    borderWidth: 1,
-    borderColor: c.border,
-    paddingHorizontal: 14,
-    color: c.onSurface,
-    fontSize: 14,
-  },
-  discoverBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 6,
-    height: 36,
-    borderRadius: 10,
-    backgroundColor: c.accent,
-    alignSelf: "flex-start",
-    paddingHorizontal: 14,
-  },
-  discoverBtnText: {
-    color: "#fff",
-    fontSize: 12.5,
-    fontWeight: "700",
-  },
-  discoverFeedback: {
-    backgroundColor: c.surfaceTertiary,
-    borderRadius: 10,
-    padding: 8,
-    marginBottom: 10,
-    borderLeftWidth: 3,
-    borderLeftColor: c.success,
-  },
-  discoverFeedbackText: {
-    color: c.onSurface,
-    fontSize: 12,
-    fontWeight: "600",
-  },
-  discoverEmptyBtn: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
-    marginTop: 12,
     paddingHorizontal: 16,
-    paddingVertical: 10,
-    borderRadius: 12,
     backgroundColor: c.surfaceSecondary,
     borderWidth: 1,
     borderColor: c.border,
   },
-  discoverEmptyText: {
-    color: c.accent,
-    fontSize: 13,
-    fontWeight: "600",
-  },
-  deviceSuggestion: {
-    backgroundColor: c.brandTertiary,
-    borderRadius: 14,
-    padding: 12,
-    marginBottom: 12,
-    borderWidth: 1,
-    borderColor: c.brandSecondary,
-  },
-  deviceSuggestionTitle: {
-    color: c.onBrandTertiary,
-    fontSize: 11.5,
-    fontWeight: "700",
-    textTransform: "uppercase",
-    marginBottom: 4,
-  },
-  deviceSuggestionText: { color: c.onBrandSecondary, fontSize: 13.5, fontWeight: "600" },
+  storageText: { color: c.onSurfaceTertiary, fontSize: 13 },
+  bold: { color: c.onSurface, fontWeight: "600" },
+  storageDivider: { width: 1, height: 14, backgroundColor: c.divider },
 }));

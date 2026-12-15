@@ -15,7 +15,7 @@ const dark = {
   onSurfaceTertiary: "#8B95A4",
   surfaceInverse: "#F2F5F9",
   onSurfaceInverse: "#05070B",
-  muted: "#6A7482",
+  muted: "#8B96A6",
 
   brand: "#2F7BFF",
   onBrand: "#FFFFFF",
@@ -25,7 +25,7 @@ const dark = {
   onBrandSecondary: "#9CC4FF",
   brandTertiary: "#0E1828",
   onBrandTertiary: "#7FB5FF",
-  accent: "#5CE1FF",
+  accent: "#38BDF8",
   glow: "#1747A6",
 
   success: "#34D399",
@@ -34,8 +34,8 @@ const dark = {
   onWarning: "#1A1003",
   error: "#F87171",
   onError: "#1A0505",
-  info: "#5CE1FF",
-  onInfo: "#03141A",
+  info: "#38BDF8",
+  onInfo: "#04141D",
 
   border: "#1A2029",
   borderStrong: "#2A3442",
@@ -53,7 +53,7 @@ const light: ThemeColors = {
   onSurfaceTertiary: "#5B6573",
   surfaceInverse: "#0B0F16",
   onSurfaceInverse: "#FFFFFF",
-  muted: "#7A8493",
+  muted: "#5C6675",
 
   brand: "#1F6BFF",
   onBrand: "#FFFFFF",
@@ -63,12 +63,12 @@ const light: ThemeColors = {
   onBrandSecondary: "#1550C7",
   brandTertiary: "#EEF4FF",
   onBrandTertiary: "#1F6BFF",
-  accent: "#0AA5C9",
+  accent: "#02779E",
   glow: "#9CC0FF",
 
   success: "#15803D",
   onSuccess: "#FFFFFF",
-  warning: "#B45309",
+  warning: "#A14807",
   onWarning: "#FFFFFF",
   error: "#B91C1C",
   onError: "#FFFFFF",

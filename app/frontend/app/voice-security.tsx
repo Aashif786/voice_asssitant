@@ -27,10 +27,13 @@ export default function VoiceSecurityScreen() {
   const [picker, setPicker] = useState<OptionPicker<any> | null>(null);
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
 
   // Stop active recording and clear timer handles on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (timerRef.current) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -42,107 +45,233 @@ export default function VoiceSecurityScreen() {
   const isEnrolled = settings.voiceEnrolled;
 
   const startEnrollmentFlow = async () => {
-    await VoiceSecurityService.startEnrollment();
+    setTestResult(null);
+    try {
+      const startRes = await VoiceSecurityService.startEnrollment();
+      if (!startRes.ok) {
+        setTestResult({
+          score: 0,
+          verified: false,
+          message: startRes.message || "Unable to start voice enrollment session.",
+        });
+        return;
+      }
+      setStep(0);
+      setEnrolling(true);
+    } catch (e: any) {
+      setTestResult({
+        score: 0,
+        verified: false,
+        message: e?.message || "Unable to start voice enrollment session.",
+      });
+    }
+  };
+
+  const handleCancelEnrollment = async () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    await RealVoiceCaptureService.cancel();
+    if (!mountedRef.current) return;
+    setRecording(false);
+    setEnrolling(false);
     setStep(0);
-    setEnrolling(true);
     setTestResult(null);
   };
 
   const handleRecordSample = async () => {
+    if (recording) return;
+    setTestResult(null);
     setRecording(true);
-    const startRes = await RealVoiceCaptureService.start();
-    if (!startRes.ok) {
-      setRecording(false);
-      return;
-    }
-
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-    }
-
-    timerRef.current = setTimeout(async () => {
-      timerRef.current = null;
-      const audioResult = await RealVoiceCaptureService.stop();
-      setRecording(false);
-      if (!audioResult?.base64Audio) return;
-
-      if (!audioResult.isRawPcm) {
+    try {
+      const startRes = await RealVoiceCaptureService.start();
+      if (!startRes.ok) {
+        if (!mountedRef.current) return;
+        setRecording(false);
         setTestResult({
           score: 0,
           verified: false,
-          message: "Voice enrollment requires raw 16 kHz PCM audio. Compressed fallback audio (.m4a/.webm) cannot be used.",
+          message: startRes.reason || "Could not start microphone recording. Check microphone permissions.",
         });
         return;
       }
 
-      const res = await VoiceSecurityService.addSample(audioResult);
-      if (res.success) {
-        if (step + 1 < CALIBRATION_PROMPTS.length) {
-          setStep(step + 1);
-        } else {
-          const fin = await VoiceSecurityService.finalizeEnrollment();
-          if (fin.success) {
-            update({ voiceEnrolled: true });
-            setEnrolling(false);
-          }
-        }
-      } else {
-        const detail = res.reason ? ` (${res.reason})` : "";
-        setTestResult({
-          score: 0,
-          verified: false,
-          message: `${res.message || "Voice sample enrollment failed"}${detail}`,
-        });
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
       }
-    }, 3000);
+
+      timerRef.current = setTimeout(async () => {
+        timerRef.current = null;
+        try {
+          const audioResult = await RealVoiceCaptureService.stop();
+          if (!mountedRef.current) return;
+          setRecording(false);
+
+          if (!audioResult?.base64Audio) {
+            setTestResult({
+              score: 0,
+              verified: false,
+              message: "No audio captured. Please check microphone permissions and try again.",
+            });
+            return;
+          }
+
+          if (!audioResult.isRawPcm) {
+            setTestResult({
+              score: 0,
+              verified: false,
+              message: "Voice enrollment requires raw 16 kHz PCM audio. Compressed fallback audio (.m4a/.webm) cannot be used.",
+            });
+            return;
+          }
+
+          const res = await VoiceSecurityService.addSample(audioResult);
+          if (!mountedRef.current) return;
+          if (res.success) {
+            if (step + 1 < CALIBRATION_PROMPTS.length) {
+              setStep(step + 1);
+            } else {
+              const fin = await VoiceSecurityService.finalizeEnrollment();
+              if (!mountedRef.current) return;
+              if (fin.success) {
+                update({ voiceEnrolled: true });
+                setEnrolling(false);
+                setTestResult({
+                  score: 1,
+                  verified: true,
+                  message: fin.message || "Owner voice profile enrolled and encrypted.",
+                });
+              } else {
+                setTestResult({
+                  score: 0,
+                  verified: false,
+                  message: fin.message || "Failed to finalize voice enrollment. Please try again.",
+                });
+              }
+            }
+          } else {
+            const detail = res.reason ? ` (${res.reason})` : "";
+            setTestResult({
+              score: 0,
+              verified: false,
+              message: `${res.message || "Voice sample enrollment failed"}${detail}`,
+            });
+          }
+        } catch (e: any) {
+          if (!mountedRef.current) return;
+          setRecording(false);
+          setTestResult({
+            score: 0,
+            verified: false,
+            message: e?.message || "Voice sample processing failed.",
+          });
+        }
+      }, 3000);
+    } catch (e: any) {
+      if (!mountedRef.current) return;
+      setRecording(false);
+      setTestResult({
+        score: 0,
+        verified: false,
+        message: e?.message || "Could not start recording.",
+      });
+    }
   };
 
   const handleTestVoice = async () => {
+    if (recording) return;
+    setTestResult(null);
     setRecording(true);
-    const startRes = await RealVoiceCaptureService.start();
-    if (!startRes.ok) {
-      setRecording(false);
-      return;
-    }
-
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-    }
-
-    timerRef.current = setTimeout(async () => {
-      timerRef.current = null;
-      const audioResult = await RealVoiceCaptureService.stop();
-      setRecording(false);
-      if (!audioResult?.base64Audio) return;
-
-      if (!audioResult.isRawPcm) {
+    try {
+      const startRes = await RealVoiceCaptureService.start();
+      if (!startRes.ok) {
+        if (!mountedRef.current) return;
+        setRecording(false);
         setTestResult({
           score: 0,
           verified: false,
-          message: "Speaker verification requires raw 16 kHz PCM audio. Compressed fallback audio (.m4a/.webm) cannot be verified.",
+          message: startRes.reason || "Could not start microphone recording. Check microphone permissions.",
         });
         return;
       }
 
-      const res = await VoiceSecurityService.verifySpeaker(
-        audioResult,
-        settings.voiceVerificationThreshold,
-        settings.antiSpoofingEnabled
-      );
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+      }
+
+      timerRef.current = setTimeout(async () => {
+        timerRef.current = null;
+        try {
+          const audioResult = await RealVoiceCaptureService.stop();
+          if (!mountedRef.current) return;
+          setRecording(false);
+
+          if (!audioResult?.base64Audio) {
+            setTestResult({
+              score: 0,
+              verified: false,
+              message: "No audio captured. Please check microphone permissions and try again.",
+            });
+            return;
+          }
+
+          if (!audioResult.isRawPcm) {
+            setTestResult({
+              score: 0,
+              verified: false,
+              message: "Speaker verification requires raw 16 kHz PCM audio. Compressed fallback audio (.m4a/.webm) cannot be verified.",
+            });
+            return;
+          }
+
+          const res = await VoiceSecurityService.verifySpeaker(
+            audioResult,
+            settings.voiceVerificationThreshold,
+            settings.antiSpoofingEnabled
+          );
+          if (!mountedRef.current) return;
+          setTestResult({
+            score: res.score,
+            verified: res.verified,
+            message: res.message,
+          });
+        } catch (e: any) {
+          if (!mountedRef.current) return;
+          setRecording(false);
+          setTestResult({
+            score: 0,
+            verified: false,
+            message: e?.message || "Speaker verification failed.",
+          });
+        }
+      }, 2500);
+    } catch (e: any) {
+      if (!mountedRef.current) return;
+      setRecording(false);
       setTestResult({
-        score: res.score,
-        verified: res.verified,
-        message: res.message,
+        score: 0,
+        verified: false,
+        message: e?.message || "Could not start recording.",
       });
-    }, 2500);
+    }
   };
 
   const handleDeleteProfile = async () => {
-    await VoiceSecurityService.deleteProfile();
-    update({ voiceEnrolled: false });
-    setDeleteSheet(false);
-    setEnrolling(false);
-    setTestResult(null);
+    try {
+      await VoiceSecurityService.deleteProfile();
+      update({ voiceEnrolled: false });
+      setDeleteSheet(false);
+      setEnrolling(false);
+      setTestResult(null);
+    } catch (e: any) {
+      setDeleteSheet(false);
+      setTestResult({
+        score: 0,
+        verified: false,
+        message: e?.message || "Failed to delete voice profile.",
+      });
+    }
   };
 
   const thresholdLabel =
@@ -180,17 +309,25 @@ export default function VoiceSecurityScreen() {
                 onPress={handleRecordSample}
                 disabled={recording}
                 style={[s.recordBtn, recording && s.recordBtnActive]}
+                accessibilityRole="button"
+                accessibilityLabel={recording ? "Analyzing audio" : "Tap and speak prompt"}
                 testID="enroll-record-button"
               >
-                <Icon name={recording ? "radio" : "mic"} size={22} color="#ffffff" />
-                <Text style={s.recordBtnText}>{recording ? "Analyzing audio..." : "Tap & Speak Prompt"}</Text>
+                <Icon
+                  name={recording ? "radio" : "mic"}
+                  size={22}
+                  color={recording ? colors.onError : colors.onBrandPrimary}
+                />
+                <Text style={[s.recordBtnText, recording && s.recordBtnTextActive]}>
+                  {recording ? "Analyzing audio..." : "Tap & Speak Prompt"}
+                </Text>
               </Pressable>
             </View>
             <Row
               icon="close-circle-outline"
               title="Cancel enrollment"
               danger
-              onPress={() => setEnrolling(false)}
+              onPress={handleCancelEnrollment}
               last
               testID="cancel-enrollment"
             />
@@ -210,31 +347,16 @@ export default function VoiceSecurityScreen() {
                   icon="refresh-outline"
                   title="Re-enroll voice"
                   subtitle="Record fresh calibration prompts"
-                  onPress={startEnrollmentFlow}
+                  onPress={recording ? undefined : startEnrollmentFlow}
                   testID="re-enroll-row"
                 />
                 <Row
                   icon="checkmark-circle-outline"
                   title={recording ? "Testing..." : "Test voice recognition"}
                   subtitle="Speak an utterance to check confidence score"
-                  onPress={handleTestVoice}
+                  onPress={recording ? undefined : handleTestVoice}
                   testID="test-voice-row"
                 />
-                {testResult && (
-                  <View style={s.testCard} testID="test-result-card">
-                    <View style={s.testResultHeader}>
-                      <Icon
-                        name={testResult.verified ? "checkmark-circle" : "close-circle"}
-                        size={20}
-                        color={testResult.verified ? colors.success : colors.error}
-                      />
-                      <Text style={[s.testResultTitle, { color: testResult.verified ? colors.success : colors.error }]}>
-                        {testResult.verified ? "Authorized Owner" : "Verification Failed"}
-                      </Text>
-                    </View>
-                    <Text style={s.testResultBody}>{testResult.message}</Text>
-                  </View>
-                )}
                 <Row
                   icon="trash-outline"
                   title="Delete voice profile"
@@ -256,6 +378,28 @@ export default function VoiceSecurityScreen() {
               />
             )}
           </Section>
+        )}
+
+        {testResult && (
+          <View style={s.testCard} testID="test-result-card">
+            <View style={s.testResultHeader}>
+              <Icon
+                name={testResult.verified ? "checkmark-circle" : "close-circle"}
+                size={20}
+                color={testResult.verified ? colors.success : colors.error}
+              />
+              <Text style={[s.testResultTitle, { color: testResult.verified ? colors.success : colors.error }]}>
+                {testResult.verified
+                  ? enrolling
+                    ? "Sample Accepted"
+                    : "Authorized Owner"
+                  : enrolling
+                  ? "Enrollment Issue"
+                  : "Verification Failed"}
+              </Text>
+            </View>
+            <Text style={s.testResultBody}>{testResult.message}</Text>
+          </View>
         )}
 
         <Section title="Authorization & Security Policies" footer="Fails closed: Any unrecognized or ambiguous speaker is rejected without executing device actions or revealing personal information.">
@@ -326,7 +470,8 @@ const useStyles = makeStyles((c) => ({
   promptLabel: { fontSize: 12, fontWeight: "600", color: c.accent, textTransform: "uppercase" },
   promptText: { fontSize: 17, fontWeight: "500", color: c.onSurface, marginVertical: 12, lineHeight: 24 },
   recordBtn: {
-    backgroundColor: c.accent,
+    backgroundColor: c.brandPrimary,
+    minHeight: 48,
     paddingVertical: 14,
     borderRadius: 10,
     flexDirection: "row",
@@ -336,7 +481,8 @@ const useStyles = makeStyles((c) => ({
     marginTop: 6,
   },
   recordBtnActive: { backgroundColor: c.error },
-  recordBtnText: { color: "#ffffff", fontWeight: "600", fontSize: 15 },
+  recordBtnText: { color: c.onBrandPrimary, fontWeight: "600", fontSize: 15 },
+  recordBtnTextActive: { color: c.onError },
   testCard: {
     backgroundColor: c.surfaceSecondary,
     padding: 14,

@@ -76,24 +76,46 @@ def validate_download_url(url: str) -> str:
 
 @router.get("/catalogue", response_model=List[ModelInfo])
 async def get_catalogue(
-    provider: str = Query("all", description="Filter by provider: all, Hugging Face, DeepSeek, Meta, Alibaba, Google, Microsoft, System Native"),
+    provider: str = Query("all", description="Filter by provider: all, Hugging Face, DeepSeek, Meta, Alibaba, Google, Microsoft, System / Cloud, or custom author"),
     type: str = Query("all", description="Filter by type: all, llm, stt"),
-    query: Optional[str] = Query(None, description="Search query")
+    query: Optional[str] = Query(None, description="Search query"),
+    sizeRange: str = Query("all", description="Filter by size range: all, lt500mb, 500mb_2gb, gt2gb, none"),
+    quantization: str = Query("all", description="Filter by quantization: all, Q4, Q8, FP16"),
+    spec: str = Query("all", description="Filter by spec: all, fast, reasoning, multilingual, local"),
 ):
-    return model_manager.get_catalogue(provider=provider, model_type=type, query=query)
+    return model_manager.get_catalogue(
+        provider=provider,
+        model_type=type,
+        query=query,
+        size_range=sizeRange,
+        quantization=quantization,
+        spec=spec,
+    )
 
 
 @router.get("/discover", response_model=List[ModelInfo])
 async def discover_models(
     query: str = Query("gguf", description="Hugging Face search query"),
     type: str = Query("all", description="Model type: all, llm, stt"),
-    limit: int = Query(20, description="Max results to fetch")
+    limit: int = Query(20, description="Max results to fetch"),
+    provider: str = Query("all", description="Filter by provider or Hugging Face author"),
+    sizeRange: str = Query("all", description="Filter by size range: all, lt500mb, 500mb_2gb, gt2gb, none"),
+    quantization: str = Query("all", description="Filter by quantization: all, Q4, Q8, FP16"),
+    spec: str = Query("all", description="Filter by spec: all, fast, reasoning, multilingual, local"),
 ):
     """
     Dynamically fetches models from Hugging Face Hub on the fly.
     Allows discovering any frontier model without a fixed catalogue limit.
     """
-    items = await model_manager.fetch_dynamic_hf(query=query, model_type=type, limit=limit)
+    items = await model_manager.fetch_dynamic_hf(
+        query=query,
+        model_type=type,
+        limit=limit,
+        provider=provider,
+        size_range=sizeRange,
+        quantization=quantization,
+        spec=spec,
+    )
     return items
 
 

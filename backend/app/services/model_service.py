@@ -31,6 +31,248 @@ def validate_model_id(model_id: str) -> str:
 GB = 1024 ** 3
 MB = 1024 ** 2
 
+KNOWN_LANGUAGE_CODES = {
+    "en", "zh", "es", "fr", "de", "ja", "ko", "hi", "ar", "pt", "ru",
+    "it", "nl", "pl", "tr", "vi", "th", "id", "sv", "da", "fi", "no",
+    "cs", "uk", "he", "fa", "bn", "ta", "te", "ur", "mr",
+}
+
+PROVIDER_QUERY_ALIASES = {
+    "alibaba": "qwen",
+    "alibaba (qwen)": "qwen",
+    "qwen": "qwen",
+    "deepseek": "deepseek",
+    "meta": "llama",
+    "microsoft": "phi",
+    "google": "gemma",
+    "openai": "whisper",
+    "openai / whisper": "whisper",
+    "whisper": "whisper",
+}
+
+PRESET_PROVIDER_KEYS = set(PROVIDER_QUERY_ALIASES.keys()) | {
+    "all", "hugging face", "huggingface", "system / cloud", "system", "cloud",
+}
+
+
+def _parse_param_billions(params: str) -> Optional[float]:
+    if not params:
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([bm])", params, re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        unit = m.group(2).lower()
+        return val / 1000.0 if unit == "m" else val
+    low = params.lower()
+    if "tiny" in low:
+        return 0.039
+    if "base" in low:
+        return 0.074
+    if "small" in low:
+        return 0.244
+    if "medium" in low:
+        return 0.769
+    return None
+
+
+def _parse_params_from_meta(repo_name: str, tags: Optional[List[str]] = None) -> str:
+    combined = f"{repo_name} {' '.join(tags or [])}"
+    m = re.search(r"(?:^|[^a-zA-Z0-9]|x)(\d+(?:\.\d+)?)\s*([bBmM])(?=$|[^a-zA-Z0-9])", combined)
+    if m:
+        num = m.group(1)
+        unit = m.group(2).upper()
+        return f"{num}{unit}"
+    low = combined.lower()
+    for named, label in [("tiny", "Tiny"), ("base", "Base"), ("small", "Small"), ("medium", "Medium"), ("large", "Large")]:
+        if re.search(rf"(?:^|[^a-zA-Z0-9]){named}(?=$|[^a-zA-Z0-9])", low):
+            return label
+    return "Unknown"
+
+
+def _extract_languages_from_tags(
+    tags: Optional[List[str]] = None,
+    card_langs: Optional[List[str]] = None,
+    repo_name: str = "",
+) -> List[str]:
+    found: List[str] = []
+    is_multi = False
+
+    def _add(code: str) -> None:
+        nonlocal is_multi
+        c = code.strip().lower()
+        if c.startswith("language:"):
+            c = c.split(":", 1)[1]
+        if c == "multilingual":
+            is_multi = True
+            return
+        if c in KNOWN_LANGUAGE_CODES:
+            up = c.upper()
+            if up not in found:
+                found.append(up)
+
+    for lang in (card_langs or []):
+        if isinstance(lang, str):
+            _add(lang)
+    for tag in (tags or []):
+        if isinstance(tag, str):
+            _add(tag)
+
+    low_name = repo_name.lower()
+    if "multilingual" in low_name or "multi" in low_name:
+        is_multi = True
+    if not found and (".en" in low_name or "-en-" in low_name or low_name.endswith("-en")):
+        found.append("EN")
+
+    if len(found) > 3:
+        extra = len(found) - 2
+        return [found[0], found[1], f"+{extra}"]
+    if len(found) >= 1:
+        if is_multi and len(found) == 1:
+            return [found[0], "Multi"]
+        return found
+    if is_multi:
+        return ["EN", "Multi"]
+    return ["EN"]
+
+
+def _extract_quantization_from_filename(filename: str, default_quant: str = "Dynamic") -> str:
+    m = re.search(
+        r"(Q\d+_K_[MSL]|Q\d+_\d+|IQ\d+_[A-Z]+|BF16|FP16|F16|INT8|INT4|Q16)",
+        filename,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).upper()
+    return default_quant
+
+
+def _matches_quantization(quant_str: str, quant_filter: str) -> bool:
+    qf = (quant_filter or "all").strip().upper()
+    if not qf or qf == "ALL":
+        return True
+    q = (quant_str or "").upper()
+    if qf == "Q4":
+        return "Q4" in q or "INT4" in q
+    if qf == "Q8":
+        return "Q8" in q or "INT8" in q
+    if qf == "FP16":
+        return "FP16" in q or "F16" in q or "Q16" in q
+    return qf in q
+
+
+def _matches_provider(model_dict: Dict[str, Any], provider: str) -> bool:
+    p = (provider or "all").strip().lower()
+    if not p or p == "all":
+        return True
+    prov = model_dict.get("provider", "").lower()
+    fam = model_dict.get("family", "").lower()
+    name = model_dict.get("name", "").lower()
+    exe = model_dict.get("execution", "").lower()
+    dl = (model_dict.get("downloadUrl") or "").lower()
+    note = (model_dict.get("compatibility", {}).get("note") or "").lower()
+
+    if p in ("alibaba", "alibaba (qwen)", "qwen"):
+        return "alibaba" in prov or "qwen" in fam or "qwen" in name
+    if p == "deepseek":
+        return "deepseek" in prov or "deepseek" in fam or "deepseek" in name
+    if p == "meta":
+        return "meta" in prov or "llama" in fam or "llama" in name
+    if p == "microsoft":
+        return "microsoft" in prov or "phi" in fam or "phi" in name
+    if p == "google":
+        return "google" in prov or "gemini" in fam or "gemma" in fam
+    if p in ("hugging face", "huggingface"):
+        return "hugging face" in prov or model_dict.get("id", "").startswith("hf-")
+    if p in ("openai", "openai / whisper", "whisper"):
+        return "openai" in prov or "whisper" in fam or "whisper" in name
+    if p in ("system / cloud", "system", "cloud"):
+        return exe in ("system", "cloud") or "system" in prov or "companion" in prov
+    return p in prov or f"/{p}/" in dl or p in note
+
+
+def _matches_size_range(model_dict: Dict[str, Any], size_range: str) -> bool:
+    sr = (size_range or "all").strip().lower()
+    if not sr or sr == "all":
+        return True
+    size_bytes = int(model_dict.get("sizeBytes") or 0)
+    requires_dl = bool(model_dict.get("requiresDownload", True))
+    if sr == "none":
+        return not requires_dl or size_bytes == 0
+    if not requires_dl or size_bytes <= 0:
+        return False
+    if sr == "lt500mb":
+        return size_bytes < 500 * MB
+    if sr == "500mb_2gb":
+        return 500 * MB <= size_bytes <= 2 * GB
+    if sr == "gt2gb":
+        return size_bytes > 2 * GB
+    return True
+
+
+def _matches_spec(model_dict: Dict[str, Any], spec: str) -> bool:
+    sp = (spec or "all").strip().lower()
+    if not sp or sp == "all":
+        return True
+    params = model_dict.get("params", "")
+    exe = model_dict.get("execution", "local")
+    langs = model_dict.get("languages", [])
+    note = (model_dict.get("compatibility", {}).get("note") or "").lower()
+    text = f"{model_dict.get('id', '')} {model_dict.get('name', '')} {model_dict.get('family', '')} {note}".lower()
+
+    if sp == "fast":
+        if exe == "system" or params in ("Built-in", "Cloud/LAN"):
+            return True
+        billions = _parse_param_billions(params)
+        return billions is not None and billions < 1.5
+    if sp == "reasoning":
+        if model_dict.get("type") == "stt":
+            return False
+        if any(k in text for k in ("reasoning", "r1", "think", "distill", "phi", "gemini")):
+            return True
+        billions = _parse_param_billions(params)
+        return billions is not None and billions >= 1.5
+    if sp == "multilingual":
+        spoken = [l for l in langs if l.lower() != "code"]
+        return len(spoken) > 1 or any("+" in l or "multi" in l.lower() for l in spoken)
+    if sp == "local":
+        return exe in ("local", "system")
+    return True
+
+
+def _matches_query(model_dict: Dict[str, Any], query: Optional[str]) -> bool:
+    if not query or not query.strip():
+        return True
+    q = query.strip().lower()
+    note = (model_dict.get("compatibility", {}).get("note") or "").lower()
+    langs = " ".join(model_dict.get("languages") or []).lower()
+    haystack = " ".join([
+        model_dict.get("name", ""),
+        model_dict.get("id", ""),
+        model_dict.get("family", ""),
+        model_dict.get("provider", ""),
+        model_dict.get("quantization", ""),
+        model_dict.get("format", ""),
+        langs,
+        note,
+    ]).lower()
+    return q in haystack
+
+
+def _derive_capabilities(model_dict: Dict[str, Any]) -> List[str]:
+    caps: List[str] = []
+    if model_dict.get("type") == "stt":
+        caps.append("Speech-to-Text")
+    else:
+        caps.append("Text Generation")
+    if _matches_spec(model_dict, "reasoning"):
+        caps.append("Reasoning")
+    if any(l.lower() == "code" for l in model_dict.get("languages", [])):
+        caps.append("Code")
+    if _matches_spec(model_dict, "multilingual"):
+        caps.append("Multilingual")
+    caps.append("Cloud API" if model_dict.get("execution") == "cloud" else "Offline")
+    return caps
+
 # Frontier Curated Baseline Models (LLMs + STTs)
 FRONTIER_BASELINE: List[Dict[str, Any]] = [
     # ======================== Frontier LLM Models ========================
@@ -398,14 +640,14 @@ FRONTIER_BASELINE: List[Dict[str, Any]] = [
         "name": "Distil-Whisper Large v3",
         "params": "756M",
         "sizeBytes": 1510000000,
-        "format": "CTranslate2",
-        "quantization": "INT8",
+        "format": "GGML",
+        "quantization": "Q16",
         "languages": ["EN"],
         "execution": "local",
         "requiresDownload": True,
-        "compatibility": {"level": "likely", "note": "6x faster than Whisper-large with 99% accuracy"},
+        "compatibility": {"level": "likely", "note": "6x faster than Whisper-large in GGML format · ~1.5 GB"},
         "hue": "success",
-        "downloadUrl": "https://huggingface.co/Systran/faster-distil-whisper-large-v3/resolve/main/model.bin"
+        "downloadUrl": "https://huggingface.co/distil-whisper/distil-large-v3-ggml/resolve/main/ggml-distil-large-v3.bin"
     },
     {
         "id": "stt-moonshine-base",
@@ -414,15 +656,14 @@ FRONTIER_BASELINE: List[Dict[str, Any]] = [
         "family": "Moonshine",
         "name": "Moonshine Base STT",
         "params": "100M",
-        "sizeBytes": 200000000,
+        "sizeBytes": 0,
         "format": "ONNX",
         "quantization": "INT8",
         "languages": ["EN"],
-        "execution": "local",
-        "requiresDownload": True,
-        "compatibility": {"level": "likely", "note": "Frontier real-time edge speech recognition"},
-        "hue": "brand",
-        "downloadUrl": "https://huggingface.co/UsefulSensors/moonshine/resolve/main/base.tar.gz"
+        "execution": "cloud",
+        "requiresDownload": False,
+        "compatibility": {"level": "unlikely", "note": "Requires companion ONNX runtime · not supported natively by mobile whisper.rn"},
+        "hue": "brand"
     },
     {
         "id": "stt-companion",
@@ -504,103 +745,257 @@ class ModelManager:
             return self.custom_models[norm]
         return None
 
-    async def fetch_dynamic_hf(self, query: str = "gguf", model_type: str = "all", limit: int = 20) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _sibling_size(sibling: Dict[str, Any]) -> int:
+        size = sibling.get("size")
+        if isinstance(size, (int, float)) and size > 0:
+            return int(size)
+        lfs = sibling.get("lfs")
+        if isinstance(lfs, dict):
+            lfs_size = lfs.get("size")
+            if isinstance(lfs_size, (int, float)) and lfs_size > 0:
+                return int(lfs_size)
+        return 0
+
+    @classmethod
+    def _select_weight_sibling(
+        cls,
+        siblings: List[Dict[str, Any]],
+        m_type: str,
+        quantization: str = "all",
+        size_range: str = "all",
+    ) -> Optional[Dict[str, Any]]:
+        if m_type == "llm":
+            candidates = [
+                s for s in siblings
+                if (s.get("rfilename") or "").lower().endswith(".gguf")
+            ]
+            default_quant = "Dynamic"
+        else:
+            candidates = [
+                s for s in siblings
+                if (s.get("rfilename") or "").lower().endswith(".bin")
+                and not (s.get("rfilename") or "").lower().endswith(".mlmodelc.zip")
+            ]
+            default_quant = "Q16"
+
+        if not candidates:
+            return None
+
+        if quantization and quantization.lower() != "all":
+            candidates = [
+                s for s in candidates
+                if _matches_quantization(
+                    _extract_quantization_from_filename(s.get("rfilename", ""), default_quant),
+                    quantization,
+                )
+            ]
+            if not candidates:
+                return None
+
+        if size_range and size_range.lower() not in ("all", "none"):
+            sized = [s for s in candidates if cls._sibling_size(s) > 0]
+            if sized:
+                matching_size = [
+                    s for s in sized
+                    if _matches_size_range({"sizeBytes": cls._sibling_size(s), "requiresDownload": True}, size_range)
+                ]
+                if not matching_size:
+                    return None
+                candidates = matching_size
+
+        pref_order = ["q4_k_m", "q4_0", "q4_1", "q5_k_m", "q5_0", "q8_0", "f16", "fp16"]
+        for pref in pref_order:
+            match = next((s for s in candidates if pref in (s.get("rfilename") or "").lower()), None)
+            if match:
+                return match
+        return candidates[0]
+
+    async def fetch_dynamic_hf(
+        self,
+        query: str = "gguf",
+        model_type: str = "all",
+        limit: int = 20,
+        provider: str = "all",
+        size_range: str = "all",
+        quantization: str = "all",
+        spec: str = "all",
+    ) -> List[Dict[str, Any]]:
         """
         Dynamically fetches frontier models directly from Hugging Face Hub API.
-        Extracts verified binary weight URLs (.gguf / .bin) with no fixed number of models.
+        Extracts verified binary weight URLs (.gguf / .bin) and real blob sizes.
         """
-        results = []
+        if (size_range or "").lower() == "none":
+            return []
+
+        results: List[Dict[str, Any]] = []
         try:
-            timeout = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+            timeout = httpx.Timeout(connect=5.0, read=12.0, write=5.0, pool=5.0)
             async with httpx.AsyncClient(timeout=timeout) as client:
-                params = {
-                    "search": query,
-                    "sort": "downloads",
-                    "direction": "-1",
-                    "limit": limit,
-                    "expand[]": "siblings"
-                }
+                effective_query = (query or "").strip()
+                prov_norm = (provider or "all").strip().lower()
+                alias_kw = PROVIDER_QUERY_ALIASES.get(prov_norm)
+                if alias_kw and alias_kw not in effective_query.lower():
+                    effective_query = f"{effective_query} {alias_kw}".strip() if effective_query and effective_query != "gguf" else alias_kw
+                if not effective_query:
+                    effective_query = "whisper" if model_type == "stt" else "gguf"
+
+                params: List[tuple[str, str]] = [
+                    ("search", effective_query),
+                    ("sort", "downloads"),
+                    ("direction", "-1"),
+                    ("limit", str(min(max(limit, 1), 40))),
+                    ("blobs", "true"),
+                    ("full", "true"),
+                    ("expand[]", "siblings"),
+                    ("expand[]", "tags"),
+                ]
                 if model_type == "stt":
-                    params["pipeline_tag"] = "automatic-speech-recognition"
+                    params.append(("pipeline_tag", "automatic-speech-recognition"))
                 elif model_type == "llm":
-                    params["pipeline_tag"] = "text-generation"
+                    params.append(("pipeline_tag", "text-generation"))
+                    params.append(("filter", "gguf"))
+
+                if prov_norm and prov_norm not in PRESET_PROVIDER_KEYS:
+                    params.append(("author", provider.strip()))
 
                 url = "https://huggingface.co/api/models"
                 res = await client.get(url, params=params)
-                if res.status_code == 200:
-                    items = res.json()
-                    for item in items:
-                        model_id_str = item.get("id", "")
-                        if not model_id_str:
-                            continue
-                        author = model_id_str.split("/")[0] if "/" in model_id_str else "Community"
-                        repo_name = model_id_str.split("/")[-1] if "/" in model_id_str else model_id_str
-                        siblings = [s.get("rfilename", "") for s in item.get("siblings", [])]
+                if res.status_code != 200:
+                    return []
 
-                        is_stt = model_type == "stt" or "whisper" in model_id_str.lower() or "speech" in model_id_str.lower()
-                        m_type = "stt" if is_stt else "llm"
+                items = res.json()
+                candidates_meta: List[tuple[Dict[str, Any], str, List[Dict[str, Any]]]] = []
+                for item in items:
+                    model_id_str = item.get("id", "")
+                    if not model_id_str:
+                        continue
+                    tags = item.get("tags") or []
+                    pipeline_tag = item.get("pipeline_tag") or ""
+                    low_id = model_id_str.lower()
+                    is_stt = (
+                        model_type == "stt"
+                        or pipeline_tag == "automatic-speech-recognition"
+                        or "whisper" in low_id
+                        or "speech" in low_id
+                    )
+                    m_type = "stt" if is_stt else "llm"
+                    if model_type in ("llm", "stt") and m_type != model_type:
+                        continue
 
-                        # Extract exact binary weight file
-                        target_file = None
-                        quantization = "Dynamic"
-                        format_str = "GGUF" if m_type == "llm" else "GGML"
+                    siblings = item.get("siblings") or []
+                    # Preliminary check (ignoring size_range until blob sizes are known)
+                    if not self._select_weight_sibling(siblings, m_type, quantization=quantization, size_range="all"):
+                        continue
+                    candidates_meta.append((item, m_type, siblings))
 
-                        if m_type == "llm":
-                            gguf_candidates = [f for f in siblings if f.lower().endswith(".gguf")]
-                            if gguf_candidates:
-                                # Prioritize popular mobile quantizations
-                                pref_order = ["q4_k_m", "q4_0", "q4_1", "q5_k_m", "q5_0", "q8_0", "f16"]
-                                for pref in pref_order:
-                                    match = next((f for f in gguf_candidates if pref in f.lower()), None)
-                                    if match:
-                                        target_file = match
-                                        quantization = pref.upper()
-                                        break
-                                if not target_file:
-                                    target_file = gguf_candidates[0]
-                        else:
-                            # STT candidates (.bin for whisper.cpp)
-                            bin_candidates = [f for f in siblings if f.lower().endswith(".bin") and not f.endswith(".mlmodelc.zip")]
-                            if bin_candidates:
-                                target_file = bin_candidates[0]
-                                quantization = "Q16"
+                # Enrich missing sibling blob sizes concurrently via ?blobs=true
+                async def _enrich(item: Dict[str, Any], m_type: str, siblings: List[Dict[str, Any]]):
+                    has_sizes = any(self._sibling_size(s) > 0 for s in siblings)
+                    if has_sizes:
+                        return item, m_type, siblings, None
+                    mid = item.get("id", "")
+                    try:
+                        detail_res = await client.get(
+                            f"https://huggingface.co/api/models/{mid}",
+                            params={"blobs": "true"},
+                        )
+                        if detail_res.status_code == 200:
+                            detail = detail_res.json()
+                            return (
+                                {**item, "tags": detail.get("tags") or item.get("tags") or []},
+                                m_type,
+                                detail.get("siblings") or siblings,
+                                detail.get("cardData"),
+                            )
+                    except Exception:
+                        pass
+                    return item, m_type, siblings, None
 
-                        # Build direct download URL
-                        if target_file:
-                            download_url = f"https://huggingface.co/{model_id_str}/resolve/main/{target_file}"
-                            clean_id = f"hf-{repo_name.lower()}-{quantization.lower()}".replace(".", "-").replace("_", "-")
-                        else:
-                            # Fallback direct download link
-                            suffix = ".bin" if m_type == "stt" else ".gguf"
-                            clean_id = f"hf-{repo_name.lower().replace('.', '-')}"
-                            download_url = f"https://huggingface.co/{model_id_str}/resolve/main/{repo_name}{suffix}"
+                enriched = await asyncio.gather(
+                    *[_enrich(it, mt, sibs) for it, mt, sibs in candidates_meta[:15]],
+                    return_exceptions=False,
+                )
 
-                        entry = {
-                            "id": clean_id,
-                            "type": m_type,
-                            "provider": author,
-                            "family": repo_name.split("-")[0].capitalize(),
-                            "name": repo_name.replace("-", " ") + (f" ({quantization})" if quantization != "Dynamic" else ""),
-                            "params": "Frontier",
-                            "sizeBytes": 1024 * 1024 * (500 if m_type == "stt" else 1200),
-                            "format": format_str,
-                            "quantization": quantization,
-                            "languages": ["EN", "Multi"],
-                            "execution": "local",
-                            "requiresDownload": True,
-                            "compatibility": {"level": "likely", "note": f"Hugging Face dynamic repository: {model_id_str}"},
-                            "hue": "brand",
-                            "downloadUrl": download_url
-                        }
-                        results.append(entry)
-                        norm_clean_id = clean_id.lower()
-                        self.custom_models[norm_clean_id] = entry
-                        save_custom_model_record(norm_clean_id, entry)
+                for item, m_type, siblings, card_data in enriched:
+                    chosen = self._select_weight_sibling(
+                        siblings,
+                        m_type,
+                        quantization=quantization,
+                        size_range=size_range,
+                    )
+                    if not chosen:
+                        continue
+
+                    model_id_str = item.get("id", "")
+                    author = item.get("author") or (model_id_str.split("/")[0] if "/" in model_id_str else "Community")
+                    repo_name = model_id_str.split("/")[-1] if "/" in model_id_str else model_id_str
+                    target_file = chosen.get("rfilename", "")
+                    if not target_file:
+                        continue
+
+                    default_quant = "Q16" if m_type == "stt" else "Dynamic"
+                    parsed_quant = _extract_quantization_from_filename(target_file, default_quant)
+                    size_bytes = self._sibling_size(chosen)
+                    tags = item.get("tags") or []
+                    card_langs = (card_data or {}).get("language") if isinstance(card_data, dict) else None
+                    if isinstance(card_langs, str):
+                        card_langs = [card_langs]
+                    languages = _extract_languages_from_tags(tags, card_langs, repo_name)
+                    parsed_params = _parse_params_from_meta(repo_name, tags)
+                    format_str = "GGUF" if m_type == "llm" else "GGML"
+                    download_url = f"https://huggingface.co/{model_id_str}/resolve/main/{target_file}"
+                    clean_id = re.sub(
+                        r"[^a-z0-9-]+",
+                        "-",
+                        f"hf-{repo_name.lower()}-{parsed_quant.lower()}",
+                    ).strip("-")
+
+                    entry: Dict[str, Any] = {
+                        "id": clean_id,
+                        "type": m_type,
+                        "provider": author,
+                        "family": repo_name.split("-")[0].capitalize(),
+                        "name": repo_name.replace("-", " ") + (f" ({parsed_quant})" if parsed_quant != "Dynamic" else ""),
+                        "params": parsed_params,
+                        "sizeBytes": size_bytes,
+                        "format": format_str,
+                        "quantization": parsed_quant,
+                        "languages": languages,
+                        "execution": "local",
+                        "requiresDownload": True,
+                        "compatibility": {"level": "likely", "note": f"Hugging Face repository: {model_id_str}"},
+                        "hue": "brand",
+                        "downloadUrl": download_url,
+                    }
+                    entry["capabilities"] = _derive_capabilities(entry)
+
+                    if not _matches_provider(entry, provider):
+                        continue
+                    if not _matches_size_range(entry, size_range):
+                        continue
+                    if not _matches_quantization(entry["quantization"], quantization):
+                        continue
+                    if not _matches_spec(entry, spec):
+                        continue
+
+                    results.append(entry)
+                    norm_clean_id = clean_id.lower()
+                    self.custom_models[norm_clean_id] = entry
+                    save_custom_model_record(norm_clean_id, entry)
         except Exception:
             pass
         return results
 
-    def get_catalogue(self, provider: str = "all", model_type: str = "all", query: Optional[str] = None) -> List[ModelInfo]:
+    def get_catalogue(
+        self,
+        provider: str = "all",
+        model_type: str = "all",
+        query: Optional[str] = None,
+        size_range: str = "all",
+        quantization: str = "all",
+        spec: str = "all",
+    ) -> List[ModelInfo]:
         """
         Returns full catalogue: baseline frontier models + dynamic models + custom additions.
         """
@@ -635,26 +1030,23 @@ class ModelManager:
 
         models = []
         for d in all_models_data:
-            # Filter by type
             if model_type != "all" and d.get("type") != model_type:
                 continue
-
-            # Filter by provider
-            if provider != "all" and provider.lower() not in d.get("provider", "").lower():
+            if not _matches_provider(d, provider):
                 continue
-
-            # Filter by search query
-            if query:
-                q = query.lower()
-                name_match = q in d.get("name", "").lower()
-                family_match = q in d.get("family", "").lower()
-                id_match = q in d.get("id", "").lower()
-                if not (name_match or family_match or id_match):
-                    continue
+            if not _matches_size_range(d, size_range):
+                continue
+            if not _matches_quantization(d.get("quantization", ""), quantization):
+                continue
+            if not _matches_spec(d, spec):
+                continue
+            if not _matches_query(d, query):
+                continue
 
             is_dl = d["id"] in installed_ids or not d.get("requiresDownload", True)
             file_ext = ".bin" if d.get("type") == "stt" else ".gguf"
             file_path = str(MODELS_DIR / f"{d['id']}{file_ext}") if is_dl else None
+            caps = d.get("capabilities") or _derive_capabilities(d)
 
             models.append(
                 ModelInfo(
@@ -674,7 +1066,8 @@ class ModelManager:
                     hue=d["hue"],
                     isDownloaded=is_dl,
                     filePath=file_path,
-                    downloadUrl=d.get("downloadUrl")
+                    downloadUrl=d.get("downloadUrl"),
+                    capabilities=caps,
                 )
             )
         return models

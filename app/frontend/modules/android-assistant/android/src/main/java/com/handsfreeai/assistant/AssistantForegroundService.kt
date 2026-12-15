@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -14,6 +15,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 
 class AssistantForegroundService : Service() {
 
@@ -23,6 +25,8 @@ class AssistantForegroundService : Service() {
 
         const val ACTION_START = "com.handsfreeai.assistant.START"
         const val ACTION_STOP = "com.handsfreeai.assistant.STOP"
+        const val ACTION_PAUSE = "com.handsfreeai.assistant.PAUSE"
+        const val ACTION_RESUME = "com.handsfreeai.assistant.RESUME"
 
         const val EXTRA_PHRASE = "extra_phrase"
         const val EXTRA_SENSITIVITY = "extra_sensitivity"
@@ -61,6 +65,23 @@ class AssistantForegroundService : Service() {
             }
         }
 
+        fun pauseListening(): Map<String, Any> {
+            val instance = activeInstance
+                ?: return mapOf("ok" to false, "status" to "stopped", "message" to "Foreground service is not running.")
+            return instance.pauseDetector()
+        }
+
+        fun resumeListening(): Map<String, Any> {
+            val instance = activeInstance
+                ?: return mapOf("ok" to false, "status" to "stopped", "message" to "Foreground service is not running.")
+            return instance.resumeDetector()
+        }
+
+        fun getDetectorStatus(): String {
+            if (!isServiceRunning) return "stopped"
+            return activeInstance?.wakeWordDetector?.getStatus() ?: "stopped"
+        }
+
         fun requestTransientFocus(): Boolean = activeInstance?.requestTransientAudioFocus() ?: false
         fun abandonTransientFocus() { activeInstance?.abandonTransientAudioFocus() }
     }
@@ -93,33 +114,87 @@ class AssistantForegroundService : Service() {
         // Audio focus is requested transiently only during active command capture / speech playback.
     }
 
+    private fun hasRecordAudioPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            android.Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun pauseDetector(): Map<String, Any> {
+        return wakeWordDetector.pause()
+    }
+
+    fun resumeDetector(): Map<String, Any> {
+        if (!isServiceRunning) {
+            return mapOf("ok" to false, "status" to "stopped", "message" to "Foreground service is not running.")
+        }
+        if (!hasRecordAudioPermission()) {
+            android.util.Log.w("AssistantForegroundService", "RECORD_AUDIO permission denied on resume; stopping service.")
+            stopForegroundService()
+            return mapOf("ok" to false, "status" to "permission_denied", "message" to "Microphone permission is required.")
+        }
+        return wakeWordDetector.resume()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null || intent.action == ACTION_STOP) {
             stopForegroundService()
             return START_NOT_STICKY
         }
 
-        if (intent.action == ACTION_START) {
-            phrase = intent.getStringExtra(EXTRA_PHRASE) ?: "Hey Assistant"
-            sensitivity = intent.getStringExtra(EXTRA_SENSITIVITY) ?: "medium"
-
-            val notification = buildNotification(phrase)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
+        when (intent.action) {
+            ACTION_PAUSE -> {
+                pauseDetector()
+                return START_STICKY
             }
+            ACTION_RESUME -> {
+                resumeDetector()
+                return START_STICKY
+            }
+            ACTION_START -> {
+                phrase = intent.getStringExtra(EXTRA_PHRASE) ?: "Hey Assistant"
+                sensitivity = intent.getStringExtra(EXTRA_SENSITIVITY) ?: "medium"
 
-            isServiceRunning = true
-            wakeWordDetector.start(phrase, sensitivity)
+                val notification = buildNotification(phrase)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                            startForeground(
+                                NOTIFICATION_ID,
+                                notification,
+                                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                            )
+                        } else {
+                            startForeground(NOTIFICATION_ID, notification)
+                        }
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                } catch (e: SecurityException) {
+                    android.util.Log.e("AssistantForegroundService", "Foreground service security restriction: ${e.message}", e)
+                    isServiceRunning = false
+                    stopSelf()
+                    return START_NOT_STICKY
+                } catch (e: Exception) {
+                    android.util.Log.e("AssistantForegroundService", "Failed to start foreground service: ${e.message}", e)
+                    isServiceRunning = false
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                if (!hasRecordAudioPermission()) {
+                    android.util.Log.w("AssistantForegroundService", "RECORD_AUDIO permission denied; stopping foreground service.")
+                    stopForegroundService()
+                    return START_NOT_STICKY
+                }
+
+                isServiceRunning = true
+                val result = wakeWordDetector.start(phrase, sensitivity)
+                if (result["ok"] != true) {
+                    android.util.Log.w("AssistantForegroundService", "WakeWordDetector failed to start: ${result["message"]}")
+                }
+            }
         }
 
         return START_STICKY

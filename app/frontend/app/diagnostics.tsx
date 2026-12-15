@@ -9,6 +9,7 @@ import { Row, Section } from "@/src/components/common/Row";
 import { ScreenHeader } from "@/src/components/common/ScreenHeader";
 import { CAPABILITIES } from "@/src/constants/capabilities";
 import { useMicPermission } from "@/src/hooks/useMicPermission";
+import { AndroidAssistant } from "@/src/services/android/AndroidAssistant";
 import { modelService } from "@/src/services/models/ModelService";
 import { isExpoGo, nativeInference } from "@/src/services/native";
 import { NetworkService, type NetworkInfo } from "@/src/services/network/NetworkService";
@@ -25,12 +26,24 @@ export default function DiagnosticsScreen() {
   const s = useStyles();
   const insets = useSafeAreaInsets();
   const { perm } = useMicPermission();
-  const { selected } = useModels();
+  const { selectedLlm, selectedStt } = useModels();
   const [net, setNet] = useState<NetworkInfo | null>(null);
+  const [systemAvailable, setSystemAvailable] = useState(false);
   const [preview, setPreview] = useState<AssistantState>("idle");
   const free = modelService.availableBytes();
 
-  useEffect(() => { NetworkService.get().then(setNet); }, []);
+  useEffect(() => {
+    void NetworkService.get().then(setNet);
+    void AndroidAssistant.isSystemSpeechAvailable()
+      .then(setSystemAvailable)
+      .catch(() => setSystemAvailable(false));
+  }, []);
+
+  const wakeAvailable = wakeWordEngine.isAvailable();
+  const wakeStatus = wakeWordEngine.getStatus();
+  const sttRuntimeAvailable =
+    nativeInference.whisperAvailable || systemAvailable || speechRecognition.isAvailable();
+  const llmRuntimeAvailable = nativeInference.llamaAvailable;
 
   return (
     <View style={s.root}>
@@ -44,13 +57,68 @@ export default function DiagnosticsScreen() {
           <Row title="Free storage" value={free ? formatGB(free) : "Unavailable here"} last testID="diag-storage" />
         </Section>
 
-        <Section title="Voice pipeline" footer="Working = real today. Simulated = mock behaviour. Native pending = waiting on an Android integration.">
-          <Row title="Microphone permission" value={perm ? (perm.granted ? "Granted" : perm.canAskAgain ? "Not granted" : "Blocked") : "…"} status="implemented" testID="diag-mic" />
-          <Row title="Wake-word engine" value={wakeWordEngine.name} status="planned" testID="diag-wake" />
-          <Row title="App runtime" value={isExpoGo ? "Expo Go (no native AI)" : "Development / release build"} testID="diag-runtime" />
-          <Row title="Speech recognition" value={nativeInference.whisperAvailable ? speechRecognition.name : "whisper.rn not in this build"} status="implemented" testID="diag-stt" />
-          <Row title="LLM runtime" value={nativeInference.llamaAvailable ? "On-device · llama.rn" : "llama.rn not in this build"} status="implemented" testID="diag-llm" />
-          <Row title="Selected model" value={selected?.name ?? "None installed"} status="implemented" testID="diag-model" />
+        <Section title="Voice pipeline" footer="Working = available in this build. Native pending = requires an Android development or release build.">
+          <Row
+            title="Microphone permission"
+            value={perm ? (perm.granted ? "Granted" : perm.canAskAgain ? "Not granted" : "Blocked") : "…"}
+            status={perm?.granted ? "implemented" : undefined}
+            testID="diag-mic"
+          />
+          <Row
+            title="Wake-word engine"
+            value={wakeAvailable ? `${wakeWordEngine.name} · ${wakeStatus}` : `${wakeWordEngine.name} (unavailable)`}
+            status={wakeAvailable ? "implemented" : "planned"}
+            testID="diag-wake"
+          />
+          <Row
+            title="App runtime"
+            value={isExpoGo ? "Expo Go (no native AI)" : "Development / release build"}
+            testID="diag-runtime"
+          />
+          <Row
+            title="Speech recognition"
+            value={
+              nativeInference.whisperAvailable
+                ? speechRecognition.name
+                : systemAvailable
+                ? "System speech recognizer"
+                : speechRecognition.isAvailable()
+                ? speechRecognition.name
+                : "Unavailable in this build"
+            }
+            status={sttRuntimeAvailable ? "implemented" : "planned"}
+            testID="diag-stt"
+          />
+          <Row
+            title="LLM runtime"
+            value={llmRuntimeAvailable ? "On-device · llama.rn" : "llama.rn not in this build"}
+            status={llmRuntimeAvailable ? "implemented" : "planned"}
+            testID="diag-llm"
+          />
+          <Row
+            title="Selected LLM"
+            value={selectedLlm?.name ?? "None selected"}
+            status={
+              selectedLlm
+                ? selectedLlm.execution === "local" && !llmRuntimeAvailable
+                  ? "planned"
+                  : "implemented"
+                : undefined
+            }
+            testID="diag-model"
+          />
+          <Row
+            title="Selected STT"
+            value={selectedStt?.name ?? "None selected"}
+            status={
+              selectedStt
+                ? selectedStt.requiresDownload && !nativeInference.whisperAvailable
+                  ? "planned"
+                  : "implemented"
+                : undefined
+            }
+            testID="diag-stt-model"
+          />
           <Row title="Speech synthesis" value={speechSynthesis.name} status="implemented" testID="diag-tts" />
           <Row title="Local database" value={conversationRepository.backend === "sqlite" ? "SQLite" : "Web KV fallback"} status="implemented" testID="diag-db" />
           <Row title="Backend API" value="Optional · on-device default" status="implemented" last testID="diag-backend" />
@@ -73,7 +141,15 @@ export default function DiagnosticsScreen() {
             <VoiceOrb state={preview} size={150} testID="diag-orb" />
             <View style={s.chips}>
               {STATES.map((st) => (
-                <Pressable key={st} onPress={() => setPreview(st)} style={[s.chip, preview === st && s.chipActive]} testID={`orb-state-${st}`}>
+                <Pressable
+                  key={st}
+                  onPress={() => setPreview(st)}
+                  style={[s.chip, preview === st && s.chipActive]}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Preview ${st} orb state`}
+                  accessibilityState={{ selected: preview === st }}
+                  testID={`orb-state-${st}`}
+                >
                   <Text style={[s.chipText, preview === st && s.chipTextActive]}>{st}</Text>
                 </Pressable>
               ))}
@@ -94,8 +170,8 @@ const useStyles = makeStyles((c) => ({
   capTitle: { color: c.onSurface, fontSize: 15, fontWeight: "500", flex: 1 },
   capDetail: { color: c.muted, fontSize: 12.5, lineHeight: 18 },
   preview: { alignItems: "center", paddingVertical: 20, gap: 16 },
-  chips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 6, paddingHorizontal: 10 },
-  chip: { height: 36, paddingHorizontal: 12, borderRadius: 18, justifyContent: "center", borderWidth: 1, borderColor: c.border },
+  chips: { flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 8, paddingHorizontal: 10 },
+  chip: { minHeight: 44, paddingHorizontal: 14, borderRadius: 22, justifyContent: "center", alignItems: "center", borderWidth: 1, borderColor: c.border },
   chipActive: { borderColor: c.accent },
   chipText: { color: c.onSurfaceTertiary, fontSize: 13, textTransform: "capitalize" },
   chipTextActive: { color: c.accent },

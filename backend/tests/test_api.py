@@ -214,3 +214,131 @@ def test_system_diagnostics():
     assert data["cpuCount"] >= 1
     assert data["memoryTotalGB"] > 0
     assert data["storageFreeGB"] > 0
+
+
+def test_catalogue_multi_faceted_filters():
+    # Fast (<1.5B) must include 0.5B and 1.1B, and exclude 1.5B / 3B / 7B
+    fast_res = client.get("/api/models/catalogue", params={"type": "llm", "spec": "fast"})
+    assert fast_res.status_code == 200
+    fast_ids = {m["id"] for m in fast_res.json()}
+    assert "qwen2.5-0.5b" in fast_ids
+    assert "tinyllama-1.1b" in fast_ids
+    assert "smollm2-135m" in fast_ids
+    assert "qwen2.5-1.5b" not in fast_ids
+    assert "deepseek-r1-distill-qwen-7b" not in fast_ids
+
+    # Size range < 500 MB
+    lt500_res = client.get("/api/models/catalogue", params={"sizeRange": "lt500mb"})
+    assert lt500_res.status_code == 200
+    lt500 = lt500_res.json()
+    assert len(lt500) > 0
+    assert all(m["requiresDownload"] and 0 < m["sizeBytes"] < 500 * 1024 * 1024 for m in lt500)
+
+    # Size range none (Built-in / Cloud)
+    none_res = client.get("/api/models/catalogue", params={"sizeRange": "none"})
+    assert none_res.status_code == 200
+    none_ids = {m["id"] for m in none_res.json()}
+    assert "stt-system" in none_ids
+    assert "llm-companion" in none_ids
+    assert "qwen2.5-0.5b" not in none_ids
+
+    # Provider filter: Alibaba (Qwen)
+    qwen_res = client.get("/api/models/catalogue", params={"provider": "Alibaba (Qwen)"})
+    assert qwen_res.status_code == 200
+    assert len(qwen_res.json()) >= 3
+    assert all("qwen" in m["name"].lower() or "alibaba" in m["provider"].lower() for m in qwen_res.json())
+
+    # Multilingual excludes EN+Code only
+    multi_res = client.get("/api/models/catalogue", params={"type": "llm", "spec": "multilingual"})
+    assert multi_res.status_code == 200
+    multi_ids = {m["id"] for m in multi_res.json()}
+    assert "qwen2.5-0.5b" in multi_ids
+    assert "qwen2.5-coder-1.5b" not in multi_ids
+
+    # Quantization filter
+    q4_res = client.get("/api/models/catalogue", params={"type": "llm", "quantization": "Q4"})
+    assert q4_res.status_code == 200
+    assert all("Q4" in m["quantization"].upper() for m in q4_res.json())
+
+
+def test_discover_hf_real_metadata_and_filtering(monkeypatch):
+    import httpx
+    from backend.app.services.model_service import model_manager
+
+    mock_list_items = [
+        {
+            "id": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+            "author": "Qwen",
+            "pipeline_tag": "text-generation",
+            "tags": ["gguf", "en", "zh", "text-generation"],
+            "siblings": [
+                {"rfilename": "README.md"},
+                {"rfilename": "qwen2.5-0.5b-instruct-q4_k_m.gguf"},
+                {"rfilename": "qwen2.5-0.5b-instruct-q8_0.gguf"},
+            ],
+        },
+        {
+            "id": "example/No-GGUF-Repo",
+            "author": "example",
+            "pipeline_tag": "text-generation",
+            "tags": ["safetensors", "en"],
+            "siblings": [
+                {"rfilename": "model.safetensors", "size": 999999999},
+            ],
+        },
+    ]
+
+    mock_detail = {
+        "id": "Qwen/Qwen2.5-0.5B-Instruct-GGUF",
+        "tags": ["gguf", "en", "zh"],
+        "cardData": {"language": ["en", "zh"]},
+        "siblings": [
+            {"rfilename": "qwen2.5-0.5b-instruct-q4_k_m.gguf", "size": 491384832, "lfs": {"size": 491384832}},
+            {"rfilename": "qwen2.5-0.5b-instruct-q8_0.gguf", "size": 675710464, "lfs": {"size": 675710464}},
+        ],
+    }
+
+    class MockResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+    class MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, params=None):
+            if url == "https://huggingface.co/api/models":
+                return MockResponse(200, mock_list_items)
+            if url == "https://huggingface.co/api/models/Qwen/Qwen2.5-0.5B-Instruct-GGUF":
+                return MockResponse(200, mock_detail)
+            return MockResponse(404, {})
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockAsyncClient)
+
+    res = client.get(
+        "/api/models/discover",
+        params={"query": "qwen", "type": "llm", "quantization": "Q8", "sizeRange": "500mb_2gb"},
+    )
+    assert res.status_code == 200
+    items = res.json()
+    # Skips No-GGUF-Repo, picks Q8_0 sibling (~644 MB) instead of Q4_K_M (<500 MB)
+    assert len(items) == 1
+    item = items[0]
+    assert item["sizeBytes"] == 675710464
+    assert item["params"] == "0.5B"
+    assert item["quantization"] == "Q8_0"
+    assert item["languages"] == ["EN", "ZH"]
+    assert item["downloadUrl"].endswith("qwen2.5-0.5b-instruct-q8_0.gguf")
+
+    # Clean up injected custom model
+    model_manager.custom_models.pop(item["id"].lower(), None)

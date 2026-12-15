@@ -23,6 +23,8 @@ export default function MemoryScreen() {
   const [category, setCategory] = useState<UserMemory["category"]>("fact");
   const [clearSheet, setClearSheet] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<UserMemory | null>(null);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const loadMemories = useCallback(async () => {
     try {
@@ -35,27 +37,48 @@ export default function MemoryScreen() {
 
   useFocusEffect(
     useCallback(() => {
-      loadMemories();
+      void loadMemories();
     }, [loadMemories])
   );
 
   const handleAddMemory = async () => {
-    if (!newFact.trim()) return;
-    await MemoryRepository.addMemory(category, "User", "noted", newFact.trim());
-    setNewFact("");
-    setAddSheet(false);
-    await loadMemories();
+    const trimmed = newFact.trim();
+    if (!trimmed) {
+      setValidationError("Please enter a fact or preference before saving.");
+      return;
+    }
+    setValidationError(null);
+    setActionError(null);
+    try {
+      await MemoryRepository.addMemory(category, "User", "noted", trimmed);
+      setNewFact("");
+      setAddSheet(false);
+      await loadMemories();
+    } catch {
+      setValidationError("Could not save memory. Please try again.");
+    }
   };
 
   const handleDelete = async (id: string) => {
-    await MemoryRepository.deleteMemory(id);
-    await loadMemories();
+    setActionError(null);
+    try {
+      await MemoryRepository.deleteMemory(id);
+      await loadMemories();
+    } catch {
+      setActionError("Could not delete memory. Please try again.");
+    }
   };
 
   const handleClearAll = async () => {
-    await MemoryRepository.clearAll();
-    setClearSheet(false);
-    await loadMemories();
+    setActionError(null);
+    try {
+      await MemoryRepository.clearAll();
+      setClearSheet(false);
+      await loadMemories();
+    } catch {
+      setClearSheet(false);
+      setActionError("Could not clear memories. Please try again.");
+    }
   };
 
   const filtered = memories.filter((m) =>
@@ -90,11 +113,26 @@ export default function MemoryScreen() {
             style={s.searchInput}
             testID="search-memories-input"
           />
-          <Pressable style={s.addBtn} onPress={() => setAddSheet(true)} testID="add-memory-button">
-            <Icon name="add" size={20} color="#ffffff" />
+          <Pressable
+            style={s.addBtn}
+            onPress={() => {
+              setValidationError(null);
+              setAddSheet(true);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Add memory"
+            testID="add-memory-button"
+          >
+            <Icon name="add" size={20} color={colors.onBrandPrimary} />
             <Text style={s.addBtnText}>Add</Text>
           </Pressable>
         </View>
+
+        {actionError ? (
+          <Text style={s.errorBanner} testID="memory-action-error">
+            {actionError}
+          </Text>
+        ) : null}
 
         <Section title="Remembered Information" footer="Say 'Remember that...' during any voice conversation to automatically save personal context.">
           {filtered.length === 0 ? (
@@ -144,23 +182,43 @@ export default function MemoryScreen() {
       </KeyboardAwareScrollView>
 
       {/* Add Memory Modal */}
-      <Sheet visible={addSheet} onClose={() => setAddSheet(false)} title="Add to Personal Memory" testID="add-memory-sheet">
+      <Sheet
+        visible={addSheet}
+        onClose={() => {
+          setValidationError(null);
+          setAddSheet(false);
+        }}
+        title="Add to Personal Memory"
+        testID="add-memory-sheet"
+      >
         <Text style={s.modalSub}>Teach your assistant a personal fact, preference, or nickname.</Text>
         <TextInput
           value={newFact}
-          onChangeText={setNewFact}
+          onChangeText={(text) => {
+            setNewFact(text);
+            if (validationError) setValidationError(null);
+          }}
           placeholder="e.g. My preferred coffee is oat milk latte"
           placeholderTextColor={colors.muted}
           style={s.modalInput}
           multiline
           testID="new-memory-input"
         />
+        {validationError ? (
+          <Text style={s.validationError} testID="memory-validation-error">
+            {validationError}
+          </Text>
+        ) : null}
         <View style={s.chipRow}>
           {(["fact", "preference", "contact_alias"] as UserMemory["category"][]).map((cat) => (
             <Pressable
               key={cat}
               onPress={() => setCategory(cat)}
+              hitSlop={4}
               style={[s.chip, category === cat && s.chipActive]}
+              accessibilityRole="button"
+              accessibilityLabel={`Category ${cat.replace("_", " ")}`}
+              accessibilityState={{ selected: category === cat }}
               testID={`category-chip-${cat}`}
             >
               <Text style={[s.chipText, category === cat && s.chipTextActive]}>
@@ -170,7 +228,15 @@ export default function MemoryScreen() {
           ))}
         </View>
         <SheetButton label="Save Memory" onPress={handleAddMemory} testID="save-memory-submit" />
-        <SheetButton label="Cancel" tone="ghost" onPress={() => setAddSheet(false)} testID="cancel-memory-submit" />
+        <SheetButton
+          label="Cancel"
+          tone="ghost"
+          onPress={() => {
+            setValidationError(null);
+            setAddSheet(false);
+          }}
+          testID="cancel-memory-submit"
+        />
       </Sheet>
 
       {/* Clear Memories Modal */}
@@ -234,7 +300,8 @@ const useStyles = makeStyles((c) => ({
     fontSize: 14,
   },
   addBtn: {
-    backgroundColor: c.brand,
+    backgroundColor: c.brandPrimary,
+    minHeight: 44,
     paddingHorizontal: 16,
     paddingVertical: 12,
     borderRadius: 10,
@@ -242,7 +309,9 @@ const useStyles = makeStyles((c) => ({
     alignItems: "center",
     gap: 6,
   },
-  addBtnText: { color: "#ffffff", fontWeight: "600", fontSize: 14 },
+  addBtnText: { color: c.onBrandPrimary, fontWeight: "600", fontSize: 14 },
+  errorBanner: { color: c.error, fontSize: 13, marginBottom: 12 },
+  validationError: { color: c.error, fontSize: 12.5, marginTop: -8, marginBottom: 12 },
   emptyBox: { paddingVertical: 24, paddingHorizontal: 16, alignItems: "center" },
   emptyText: { color: c.muted, fontSize: 14, textAlign: "center", lineHeight: 20 },
   modalSub: { color: c.muted, fontSize: 13, marginBottom: 14, lineHeight: 18 },
@@ -258,16 +327,18 @@ const useStyles = makeStyles((c) => ({
     textAlignVertical: "top",
     marginBottom: 14,
   },
-  chipRow: { flexDirection: "row", gap: 8, marginBottom: 18 },
+  chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 8, marginBottom: 18 },
   chip: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 8,
+    minHeight: 44,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderRadius: 10,
     backgroundColor: c.surfaceSecondary,
     borderWidth: 1,
     borderColor: c.border,
+    justifyContent: "center",
   },
-  chipActive: { borderColor: c.brand, backgroundColor: c.brandSecondary },
-  chipText: { fontSize: 12, color: c.muted, textTransform: "capitalize" },
+  chipActive: { borderColor: c.brandPrimary, backgroundColor: c.brandSecondary },
+  chipText: { fontSize: 13, color: c.muted, textTransform: "capitalize" },
   chipTextActive: { color: c.brandPrimary, fontWeight: "600" },
 }));

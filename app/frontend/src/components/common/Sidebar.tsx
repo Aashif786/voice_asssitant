@@ -1,12 +1,13 @@
 import { APP_VERSION } from "@/src/constants/capabilities";
-import { Icon } from "@/src/components/common/Icon";
+import { Icon, type IconName } from "@/src/components/common/Icon";
 import { useTheme, makeStyles } from "@/src/theme";
 import { usePathname, useRouter } from "expo-router";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Animated,
   Modal,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -22,27 +23,19 @@ const SIDEBAR_WIDTH = 280;
 
 interface NavItem {
   label: string;
-  icon: string;
+  icon: IconName;
   route: string;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { label: "Assistant", icon: "sparkles-outline", route: "/" },
+  { label: "Assistant", icon: "sparkles-outline", route: "/(tabs)" },
   { label: "History", icon: "time-outline", route: "/(tabs)/history" },
-  { label: "Memory", icon: "bookmark-outline", route: "/memory" },
-  { label: "Routines", icon: "calendar-outline", route: "/routines" },
-  { label: "Model Manager", icon: "hardware-chip-outline", route: "/models" },
-  { label: "Device Access", icon: "shield-outline", route: "/device-access" },
-  { label: "Diagnostics", icon: "pulse-outline", route: "/diagnostics" },
+  { label: "Personal Memory", icon: "bookmark-outline", route: "/memory" },
+  { label: "Automations & Routines", icon: "calendar-outline", route: "/routines" },
 ];
 
 const BOTTOM_ITEMS: NavItem[] = [
   { label: "Settings", icon: "settings-outline", route: "/(tabs)/settings" },
-  {
-    label: "Voice Security",
-    icon: "shield-checkmark-outline",
-    route: "/voice-security",
-  },
 ];
 
 export function Sidebar({ visible, onClose }: SidebarProps) {
@@ -55,52 +48,114 @@ export function Sidebar({ visible, onClose }: SidebarProps) {
   // Initialize Animated values via useState factory to avoid accessing ref.current during render (React 19 / ESLint compliant)
   const [slideAnim] = useState(() => new Animated.Value(-SIDEBAR_WIDTH));
   const [backdropOpacity] = useState(() => new Animated.Value(0));
+  const [prevVisible, setPrevVisible] = useState(visible);
+  const [modalVisible, setModalVisible] = useState(visible);
+  const navTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  if (visible !== prevVisible) {
+    setPrevVisible(visible);
+    if (visible) {
+      setModalVisible(true);
+    }
+  }
+
+  useEffect(() => {
+    return () => {
+      if (navTimerRef.current) {
+        clearTimeout(navTimerRef.current);
+        navTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (visible) {
       Animated.parallel([
         Animated.timing(slideAnim, {
           toValue: 0,
-          duration: 260,
+          duration: 240,
           useNativeDriver: true,
         }),
         Animated.timing(backdropOpacity, {
           toValue: 1,
-          duration: 260,
+          duration: 240,
           useNativeDriver: true,
         }),
       ]).start();
-    } else {
+    } else if (modalVisible) {
       Animated.parallel([
         Animated.timing(slideAnim, {
           toValue: -SIDEBAR_WIDTH,
-          duration: 220,
+          duration: 200,
           useNativeDriver: true,
         }),
         Animated.timing(backdropOpacity, {
           toValue: 0,
-          duration: 220,
+          duration: 200,
           useNativeDriver: true,
         }),
-      ]).start();
+      ]).start(({ finished }) => {
+        if (finished) {
+          setModalVisible(false);
+        }
+      });
     }
-  }, [visible, slideAnim, backdropOpacity]);
+  }, [visible, modalVisible, slideAnim, backdropOpacity]);
+
+  const isActive = (route: string) => {
+    if (route === "/" || route === "/(tabs)") {
+      return pathname === "/" || pathname === "/(tabs)" || pathname === "/index";
+    }
+    const normalized = route.replace("/(tabs)", "");
+    return pathname === normalized || pathname.startsWith(`${normalized}/`);
+  };
 
   const navigate = (route: string) => {
+    if (isActive(route)) {
+      onClose();
+      return;
+    }
     onClose();
-    setTimeout(() => {
-      router.push(route as any);
+    if (navTimerRef.current) {
+      clearTimeout(navTimerRef.current);
+    }
+    navTimerRef.current = setTimeout(() => {
+      navTimerRef.current = null;
+      if (route.startsWith("/(tabs)")) {
+        router.replace(route as any);
+      } else {
+        router.push(route as any);
+      }
     }, 180);
   };
 
-  const isActive = (route: string) => {
-    if (route === "/") return pathname === "/";
-    return pathname.startsWith(route.replace("/(tabs)", ""));
+  const renderNavItem = (item: NavItem) => {
+    const active = isActive(item.route);
+    return (
+      <Pressable
+        key={item.route}
+        onPress={() => navigate(item.route)}
+        style={[s.navItem, active && s.navItemActive]}
+        android_ripple={{ color: colors.surfaceTertiary }}
+        accessibilityRole="button"
+        accessibilityLabel={item.label}
+        accessibilityState={{ selected: active }}
+      >
+        <Icon
+          name={item.icon}
+          size={22}
+          color={active ? colors.accent : colors.muted}
+        />
+        <Text style={[s.navLabel, active && s.navLabelActive]}>
+          {item.label}
+        </Text>
+      </Pressable>
+    );
   };
 
   return (
     <Modal
-      visible={visible}
+      visible={modalVisible}
       transparent
       animationType="none"
       onRequestClose={onClose}
@@ -111,7 +166,12 @@ export function Sidebar({ visible, onClose }: SidebarProps) {
         style={[s.backdrop, { opacity: backdropOpacity }]}
         pointerEvents={visible ? "auto" : "none"}
       >
-        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={onClose}
+          accessibilityRole="button"
+          accessibilityLabel="Close navigation menu"
+        />
       </Animated.View>
 
       {/* Sidebar panel */}
@@ -131,63 +191,26 @@ export function Sidebar({ visible, onClose }: SidebarProps) {
             <Icon name="sparkles" size={28} color={colors.accent} />
             <Text style={s.appName}>Aria</Text>
           </View>
-          <Text style={s.versionSmall}>v{APP_VERSION}</Text>
         </View>
 
-        {/* Main nav items */}
-        <View style={s.navSection}>
-          {NAV_ITEMS.map((item) => {
-            const active = isActive(item.route);
-            return (
-              <Pressable
-                key={item.route}
-                onPress={() => navigate(item.route)}
-                style={[s.navItem, active && s.navItemActive]}
-                android_ripple={{ color: colors.surfaceTertiary }}
-              >
-                <Icon
-                  name={item.icon as any}
-                  size={22}
-                  color={active ? colors.accent : colors.muted}
-                />
-                <Text
-                  style={[s.navLabel, active && s.navLabelActive]}
-                >
-                  {item.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+        <ScrollView
+          style={s.scroll}
+          contentContainerStyle={s.scrollContent}
+          showsVerticalScrollIndicator={false}
+        >
+          {/* Main nav items */}
+          <View style={s.navSection}>
+            {NAV_ITEMS.map(renderNavItem)}
+          </View>
 
-        {/* Divider */}
-        <View style={s.divider} />
+          {/* Divider */}
+          <View style={s.divider} />
 
-        {/* Bottom nav items */}
-        <View style={s.navSection}>
-          {BOTTOM_ITEMS.map((item) => {
-            const active = isActive(item.route);
-            return (
-              <Pressable
-                key={item.route}
-                onPress={() => navigate(item.route)}
-                style={[s.navItem, active && s.navItemActive]}
-                android_ripple={{ color: colors.surfaceTertiary }}
-              >
-                <Icon
-                  name={item.icon as any}
-                  size={22}
-                  color={active ? colors.accent : colors.muted}
-                />
-                <Text
-                  style={[s.navLabel, active && s.navLabelActive]}
-                >
-                  {item.label}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
+          {/* Bottom nav items */}
+          <View style={s.navSection}>
+            {BOTTOM_ITEMS.map(renderNavItem)}
+          </View>
+        </ScrollView>
 
         {/* Footer version */}
         <View style={s.footer}>
@@ -220,7 +243,7 @@ const useStyles = makeStyles((c) => ({
   },
   header: {
     paddingHorizontal: 20,
-    paddingBottom: 20,
+    paddingBottom: 16,
     borderBottomWidth: 1,
     borderBottomColor: c.border,
     marginBottom: 8,
@@ -229,7 +252,6 @@ const useStyles = makeStyles((c) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    marginBottom: 4,
   },
   appName: {
     color: c.onSurface,
@@ -237,10 +259,11 @@ const useStyles = makeStyles((c) => ({
     fontWeight: "700",
     letterSpacing: -0.4,
   },
-  versionSmall: {
-    color: c.muted,
-    fontSize: 12,
-    marginTop: 2,
+  scroll: {
+    flex: 1,
+  },
+  scrollContent: {
+    paddingBottom: 12,
   },
   navSection: {
     paddingHorizontal: 10,
@@ -250,6 +273,7 @@ const useStyles = makeStyles((c) => ({
     flexDirection: "row",
     alignItems: "center",
     gap: 14,
+    minHeight: 46,
     paddingVertical: 11,
     paddingHorizontal: 12,
     borderRadius: 10,
@@ -262,6 +286,7 @@ const useStyles = makeStyles((c) => ({
     color: c.muted,
     fontSize: 15,
     fontWeight: "500",
+    flexShrink: 1,
   },
   navLabelActive: {
     color: c.accent,
@@ -274,9 +299,10 @@ const useStyles = makeStyles((c) => ({
     marginVertical: 8,
   },
   footer: {
-    marginTop: "auto",
     paddingHorizontal: 20,
     paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: c.divider,
   },
   footerText: {
     color: c.muted,

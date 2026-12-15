@@ -1,5 +1,5 @@
 import { useFocusEffect } from "expo-router";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { KeyboardAwareScrollView } from "@/src/components/common/SafeKeyboard";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -10,6 +10,7 @@ import { ScreenHeader } from "@/src/components/common/ScreenHeader";
 import { Sheet, SheetButton } from "@/src/components/common/Sheet";
 import { DailyBriefingService } from "@/src/services/agent/DailyBriefingService";
 import { RoutineRepository, type PersonalRoutine } from "@/src/services/storage/RoutineRepository";
+import { speechSynthesis } from "@/src/services/voice";
 import { useSettings } from "@/src/store/settings";
 import { makeStyles, useTheme } from "@/src/theme";
 
@@ -22,32 +23,79 @@ export default function RoutinesScreen() {
   const [routines, setRoutines] = useState<PersonalRoutine[]>([]);
   const [briefingOutput, setBriefingOutput] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      speechSynthesis.stop();
+    };
+  }, []);
 
   const loadRoutines = useCallback(async () => {
     try {
       const list = await RoutineRepository.listRoutines();
-      setRoutines(list);
+      if (mountedRef.current) setRoutines(list);
     } catch {
-      setRoutines([]);
+      if (mountedRef.current) setRoutines([]);
     }
   }, []);
 
   useFocusEffect(
     useCallback(() => {
-      loadRoutines();
+      void loadRoutines();
     }, [loadRoutines])
   );
 
   const handleToggle = async (id: string, enabled: boolean) => {
-    await RoutineRepository.toggleRoutine(id, enabled);
-    await loadRoutines();
+    try {
+      await RoutineRepository.toggleRoutine(id, enabled);
+      await loadRoutines();
+    } catch {
+      await loadRoutines();
+    }
+  };
+
+  const speakBriefing = (text: string) => {
+    setSpeaking(true);
+    void speechSynthesis
+      .speak(text, { rate: settings.speechRate, voice: settings.voice })
+      .catch(() => {})
+      .finally(() => {
+        if (mountedRef.current) setSpeaking(false);
+      });
+  };
+
+  const handleStopSpeaking = () => {
+    speechSynthesis.stop();
+    setSpeaking(false);
+  };
+
+  const handleDismissBriefing = () => {
+    handleStopSpeaking();
+    setBriefingOutput(null);
   };
 
   const handleRunBriefing = async () => {
+    if (speaking) {
+      handleStopSpeaking();
+      return;
+    }
+    if (running) return;
     setRunning(true);
-    const result = await DailyBriefingService.generateBriefing(settings.name);
-    setRunning(false);
-    setBriefingOutput(result);
+    try {
+      const result = await DailyBriefingService.generateBriefing(settings.name);
+      if (!mountedRef.current) return;
+      setBriefingOutput(result);
+      speakBriefing(result);
+    } catch {
+      if (!mountedRef.current) return;
+      setBriefingOutput("Unable to generate daily briefing right now.");
+    } finally {
+      if (mountedRef.current) setRunning(false);
+    }
   };
 
   return (
@@ -69,21 +117,33 @@ export default function RoutinesScreen() {
 
         {/* Quick Action: Trigger Briefing */}
         <Pressable
-          style={[s.briefingCard, running && s.briefingCardActive]}
+          style={[s.briefingCard, (running || speaking) && s.briefingCardActive]}
           onPress={handleRunBriefing}
           disabled={running}
+          accessibilityRole="button"
+          accessibilityLabel={
+            running ? "Synthesizing briefing" : speaking ? "Stop daily briefing" : "Play Daily Briefing Now"
+          }
           testID="trigger-briefing-button"
         >
           <View style={s.briefingIconBox}>
-            <Icon name="sunny" size={24} color={colors.warning} />
+            <Icon name={speaking ? "stop" : "sunny"} size={24} color={speaking ? colors.error : colors.warning} />
           </View>
           <View style={{ flex: 1 }}>
             <Text style={s.briefingTitle}>
-              {running ? "Synthesizing Briefing..." : "Play Daily Briefing Now"}
+              {running
+                ? "Synthesizing Briefing..."
+                : speaking
+                ? "Stop Daily Briefing"
+                : "Play Daily Briefing Now"}
             </Text>
-            <Text style={s.briefingSub}>Combines clock, calendar agenda, battery status & reminders.</Text>
+            <Text style={s.briefingSub}>
+              {speaking
+                ? "Speaking aloud · tap to stop playback."
+                : "Combines clock, calendar agenda, battery status & reminders."}
+            </Text>
           </View>
-          <Icon name="chevron-forward" size={18} color={colors.muted} />
+          <Icon name={speaking ? "volume-high" : "chevron-forward"} size={18} color={speaking ? colors.brand : colors.muted} />
         </Pressable>
 
         <Section title="Recurring Routines" footer="Routines run automatically in the background using Android AlarmManager & WorkManager.">
@@ -103,9 +163,14 @@ export default function RoutinesScreen() {
       </KeyboardAwareScrollView>
 
       {/* Spoken Briefing Preview Sheet */}
-      <Sheet visible={briefingOutput !== null} onClose={() => setBriefingOutput(null)} title="Daily Briefing" testID="briefing-preview-sheet">
+      <Sheet visible={briefingOutput !== null} onClose={handleDismissBriefing} title="Daily Briefing" testID="briefing-preview-sheet">
         <Text style={s.briefingBody}>{briefingOutput}</Text>
-        <SheetButton label="Dismiss" tone="primary" onPress={() => setBriefingOutput(null)} testID="dismiss-briefing" />
+        {speaking ? (
+          <SheetButton label="Stop speaking" tone="danger" onPress={handleStopSpeaking} testID="stop-briefing-speech" />
+        ) : briefingOutput ? (
+          <SheetButton label="Read aloud again" tone="ghost" onPress={() => speakBriefing(briefingOutput)} testID="replay-briefing-speech" />
+        ) : null}
+        <SheetButton label="Dismiss" tone="primary" onPress={handleDismissBriefing} testID="dismiss-briefing" />
       </Sheet>
     </View>
   );

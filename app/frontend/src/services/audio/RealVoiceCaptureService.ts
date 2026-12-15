@@ -3,6 +3,7 @@ import { File } from "expo-file-system";
 import { Platform } from "react-native";
 
 import { LiveAudioStream } from "@/src/services/native";
+import { wakeWordEngine } from "@/src/services/voice";
 
 export type AudioFormat = "pcm16" | "m4a" | "webm" | "unknown";
 
@@ -23,6 +24,7 @@ class RealVoiceCaptureServiceImpl {
   private startTime = 0;
   private liveListenerAttached = false;
   private activeEngine: CaptureEngine = null;
+  private sessionCounter = 0;
 
   /**
    * Ensures the LiveAudioStream 'data' event listener is registered exactly once
@@ -42,27 +44,39 @@ class RealVoiceCaptureServiceImpl {
     if (this.isRecording) {
       await this.cancel();
     }
+    const sid = ++this.sessionCounter;
     this.isRecording = true;
     this.pcmChunks = [];
     this.startTime = Date.now();
     this.activeEngine = null;
 
+    // Pause background wake-word listener before opening the microphone
+    await wakeWordEngine.pause?.().catch(() => {});
+    if (sid !== this.sessionCounter || !this.isRecording) {
+      return { ok: false, reason: "Capture cancelled." };
+    }
+
     // 1. LiveAudioStream (Raw 16kHz 16-bit mono PCM stream via @fugood/react-native-audio-pcm-stream)
     if (LiveAudioStream) {
       try {
-        LiveAudioStream.init({
+        await LiveAudioStream.init({
           sampleRate: 16000,
           channels: 1,
           bitsPerSample: 16,
-          audioSource: 6, // VOICE_RECOGNITION
-          bufferSize: 4096,
+          audioSource: 1, // MIC (consistent hardware gain)
+          bufferSize: 2048,
           wavFile: "",
         });
+        if (sid !== this.sessionCounter || !this.isRecording) {
+          await wakeWordEngine.resume?.().catch(() => {});
+          return { ok: false, reason: "Capture cancelled." };
+        }
         this.ensureLiveAudioListener();
         this.activeEngine = "live_pcm";
         LiveAudioStream.start();
         return { ok: true };
       } catch (e: any) {
+        this.activeEngine = null;
         console.warn("[RealVoiceCapture] LiveAudioStream init failed, falling back to expo-audio:", e);
       }
     }
@@ -74,6 +88,13 @@ class RealVoiceCaptureServiceImpl {
         const { AudioModule, RecordingPresets } = require("expo-audio");
         const recorder = new AudioModule.AudioRecorder(RecordingPresets.HIGH_QUALITY);
         await recorder.prepareToRecordAsync();
+        if (sid !== this.sessionCounter || !this.isRecording) {
+          try {
+            await recorder.stop();
+          } catch {}
+          await wakeWordEngine.resume?.().catch(() => {});
+          return { ok: false, reason: "Capture cancelled." };
+        }
         recorder.record();
         this.recorder = recorder;
         this.activeEngine = "expo_audio";
@@ -81,6 +102,7 @@ class RealVoiceCaptureServiceImpl {
       } catch (e: any) {
         this.isRecording = false;
         this.activeEngine = null;
+        await wakeWordEngine.resume?.().catch(() => {});
         return { ok: false, reason: e?.message || "Failed to start microphone recording." };
       }
     }
@@ -89,6 +111,11 @@ class RealVoiceCaptureServiceImpl {
     if (Platform.OS === "web" && typeof navigator !== "undefined" && navigator.mediaDevices) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (sid !== this.sessionCounter || !this.isRecording) {
+          stream.getTracks().forEach((t: any) => t.stop());
+          await wakeWordEngine.resume?.().catch(() => {});
+          return { ok: false, reason: "Capture cancelled." };
+        }
         const MediaRec = (window as any).MediaRecorder;
         const mr = new MediaRec(stream);
         const webChunks: Blob[] = [];
@@ -106,17 +133,20 @@ class RealVoiceCaptureServiceImpl {
       } catch (e: any) {
         this.isRecording = false;
         this.activeEngine = null;
+        await wakeWordEngine.resume?.().catch(() => {});
         return { ok: false, reason: e?.message || "Web microphone access failed." };
       }
     }
 
     this.isRecording = false;
     this.activeEngine = null;
+    await wakeWordEngine.resume?.().catch(() => {});
     return { ok: false, reason: "No supported audio recording engine available." };
   }
 
   async stop(): Promise<AudioCaptureResult | null> {
     if (!this.isRecording) return null;
+    this.sessionCounter++;
     this.isRecording = false;
     const durationSec = Math.max(0.5, (Date.now() - this.startTime) / 1000);
     const engine = this.activeEngine;
@@ -129,6 +159,7 @@ class RealVoiceCaptureServiceImpl {
       } catch {}
       const combined = Buffer.concat(this.pcmChunks);
       this.pcmChunks = [];
+      await wakeWordEngine.resume?.().catch(() => {});
       return {
         base64Audio: combined.toString("base64"),
         durationSec,
@@ -138,7 +169,7 @@ class RealVoiceCaptureServiceImpl {
     }
 
     // 2. expo-audio recorder stop (Compressed .m4a fallback container)
-    if (this.recorder && typeof this.recorder.stop === "function") {
+    if (engine === "expo_audio" && this.recorder && typeof this.recorder.stop === "function") {
       try {
         await this.recorder.stop();
         const uri = this.recorder.uri;
@@ -158,13 +189,16 @@ class RealVoiceCaptureServiceImpl {
         console.warn("[RealVoiceCapture] expo-audio stop error:", e);
       } finally {
         this.recorder = null;
+        await wakeWordEngine.resume?.().catch(() => {});
       }
+      return null;
     }
 
     // 3. Web MediaRecorder stop (Compressed audio/webm fallback container)
-    if (this.recorder?.mr) {
+    if (engine === "web_media" && this.recorder?.mr) {
+      const { mr, stream, webChunks } = this.recorder;
+      this.recorder = null;
       return new Promise<AudioCaptureResult | null>((resolve) => {
-        const { mr, stream, webChunks } = this.recorder;
         mr.onstop = async () => {
           try {
             stream.getTracks().forEach((t: any) => t.stop());
@@ -179,36 +213,58 @@ class RealVoiceCaptureServiceImpl {
             });
           } catch {
             resolve(null);
+          } finally {
+            await wakeWordEngine.resume?.().catch(() => {});
           }
         };
-        mr.stop();
-        this.recorder = null;
+        try {
+          mr.stop();
+        } catch {
+          try {
+            stream.getTracks().forEach((t: any) => t.stop());
+          } catch {}
+          void wakeWordEngine.resume?.().catch(() => {});
+          resolve(null);
+        }
       });
     }
 
+    this.pcmChunks = [];
+    await wakeWordEngine.resume?.().catch(() => {});
     return null;
   }
 
   async cancel(): Promise<void> {
+    this.sessionCounter++;
+    const prevEngine = this.activeEngine;
     this.isRecording = false;
     this.activeEngine = null;
     this.pcmChunks = [];
-    if (LiveAudioStream) {
-      try {
-        await LiveAudioStream.stop();
-      } catch {}
+    try {
+      if (prevEngine === "live_pcm" && LiveAudioStream) {
+        try {
+          await LiveAudioStream.stop();
+        } catch {}
+      }
+      if (this.recorder?.stop) {
+        try {
+          await this.recorder.stop();
+        } catch {}
+      }
+      if (this.recorder?.mr) {
+        try {
+          this.recorder.mr.stop();
+        } catch {}
+      }
+      if (this.recorder?.stream) {
+        try {
+          this.recorder.stream.getTracks().forEach((t: any) => t.stop());
+        } catch {}
+      }
+      this.recorder = null;
+    } finally {
+      await wakeWordEngine.resume?.().catch(() => {});
     }
-    if (this.recorder?.stop) {
-      try {
-        await this.recorder.stop();
-      } catch {}
-    }
-    if (this.recorder?.stream) {
-      try {
-        this.recorder.stream.getTracks().forEach((t: any) => t.stop());
-      } catch {}
-    }
-    this.recorder = null;
   }
 }
 

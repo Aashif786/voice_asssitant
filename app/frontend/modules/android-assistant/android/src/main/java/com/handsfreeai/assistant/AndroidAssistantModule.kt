@@ -31,10 +31,15 @@ class AndroidAssistantModule : Module() {
 
     private var speechRecognizerManager: SpeechRecognizerManager? = null
     private var wakeWordReceiver: BroadcastReceiver? = null
+    private var registeredContext: Context? = null
+
+    @Volatile
+    private var isReceiverRegistered = false
 
     private fun registerWakeWordReceiver() {
-        if (wakeWordReceiver != null) return
+        if (isReceiverRegistered) return
         try {
+            val receiverContext = context.applicationContext ?: context
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(c: Context?, intent: Intent?) {
                     if (intent?.action == WakeWordDetector.ACTION_WAKE_WORD_DETECTED) {
@@ -42,24 +47,30 @@ class AndroidAssistantModule : Module() {
                         val timestamp = intent.getLongExtra("timestamp", System.currentTimeMillis())
                         val score = intent.getDoubleExtra("score", 1.0)
                         Log.d("AndroidAssistantModule", "Emitting onWakeWordDetected to JS: phrase='$phrase', score=$score")
-                        this@AndroidAssistantModule.sendEvent(
-                            "onWakeWordDetected",
-                            mapOf(
-                                "phrase" to phrase,
-                                "timestamp" to timestamp,
-                                "score" to score
+                        try {
+                            this@AndroidAssistantModule.sendEvent(
+                                "onWakeWordDetected",
+                                mapOf(
+                                    "phrase" to phrase,
+                                    "timestamp" to timestamp,
+                                    "score" to score
+                                )
                             )
-                        )
+                        } catch (emitEx: Exception) {
+                            Log.w("AndroidAssistantModule", "Failed to emit onWakeWordDetected event: ${emitEx.message}")
+                        }
                     }
                 }
             }
             val filter = IntentFilter(WakeWordDetector.ACTION_WAKE_WORD_DETECTED)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+                receiverContext.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
-                ContextCompat.registerReceiver(context, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                ContextCompat.registerReceiver(receiverContext, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
             }
             wakeWordReceiver = receiver
+            registeredContext = receiverContext
+            isReceiverRegistered = true
             Log.d("AndroidAssistantModule", "Wake-word BroadcastReceiver registered successfully.")
         } catch (e: Exception) {
             Log.w("AndroidAssistantModule", "Failed to register wake-word receiver: ${e.message}")
@@ -67,15 +78,19 @@ class AndroidAssistantModule : Module() {
     }
 
     private fun unregisterWakeWordReceiver() {
-        wakeWordReceiver?.let {
+        val receiver = wakeWordReceiver
+        val receiverContext = registeredContext ?: appContext.reactContext
+        if (receiver != null && receiverContext != null) {
             try {
-                context.unregisterReceiver(it)
+                receiverContext.unregisterReceiver(receiver)
                 Log.d("AndroidAssistantModule", "Wake-word BroadcastReceiver unregistered.")
             } catch (e: Exception) {
                 // Ignore if already unregistered
             }
-            wakeWordReceiver = null
         }
+        wakeWordReceiver = null
+        registeredContext = null
+        isReceiverRegistered = false
     }
 
     override fun definition() = ModuleDefinition {
@@ -283,7 +298,12 @@ class AndroidAssistantModule : Module() {
 
         // 7. Wake Word
         AsyncFunction("getWakeWordStatus") {
-            wakeWordDetector.getStatus()
+            val fgStatus = AssistantForegroundService.getDetectorStatus()
+            if (fgStatus != "stopped") {
+                fgStatus
+            } else {
+                wakeWordDetector.getStatus()
+            }
         }
 
         AsyncFunction("startWakeWord") { phrase: String, sensitivity: String ->
@@ -299,18 +319,113 @@ class AndroidAssistantModule : Module() {
         // Note: AssistantForegroundService alone owns AudioRecord capture when listening in foreground service
         // to prevent dual mic contention.
         AsyncFunction("startForegroundListening") { phrase: String, sensitivity: String ->
+            val hasMicPermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
+            if (!hasMicPermission) {
+                return@AsyncFunction mapOf(
+                    "ok" to false,
+                    "status" to "permission_denied",
+                    "message" to "Microphone permission is required for wake-word detection."
+                )
+            }
+
             registerWakeWordReceiver()
-            AssistantForegroundService.startListening(context, phrase, sensitivity)
-            mapOf("ok" to true, "message" to "Foreground listening service started.")
+            try {
+                AssistantForegroundService.startListening(context, phrase, sensitivity)
+                mapOf(
+                    "ok" to true,
+                    "status" to "listening",
+                    "phrase" to phrase,
+                    "sensitivity" to sensitivity,
+                    "message" to "Foreground listening service started."
+                )
+            } catch (e: Exception) {
+                Log.e("AndroidAssistantModule", "Failed to start foreground listening service: ${e.message}", e)
+                mapOf(
+                    "ok" to false,
+                    "status" to "error",
+                    "message" to (e.message ?: "Failed to start foreground listening service.")
+                )
+            }
         }
 
         AsyncFunction("stopForegroundListening") {
             AssistantForegroundService.stopListening(context)
-            mapOf("ok" to true, "message" to "Foreground listening service stopped.")
+            mapOf("ok" to true, "status" to "stopped", "message" to "Foreground listening service stopped.")
+        }
+
+        AsyncFunction("pauseForegroundListening") {
+            AssistantForegroundService.pauseListening()
+            mapOf(
+                "ok" to true,
+                "status" to AssistantForegroundService.getDetectorStatus()
+            )
+        }
+
+        AsyncFunction("resumeForegroundListening") {
+            AssistantForegroundService.resumeListening()
+            mapOf(
+                "ok" to true,
+                "status" to AssistantForegroundService.getDetectorStatus()
+            )
         }
 
         AsyncFunction("isForegroundServiceRunning") {
             AssistantForegroundService.isServiceRunning
+        }
+
+        AsyncFunction("hasPostNotificationsPermission") {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                true
+            } else {
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+
+        AsyncFunction("requestPostNotificationsPermission") { promise: Promise ->
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                promise.resolve(true)
+                return@AsyncFunction
+            }
+
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                promise.resolve(true)
+                return@AsyncFunction
+            }
+
+            val permissions = appContext.permissions
+            if (permissions != null) {
+                permissions.askForPermissions(
+                    { result ->
+                        val resp = result[Manifest.permission.POST_NOTIFICATIONS]
+                        val isGranted = resp?.status == PermissionsStatus.GRANTED
+                        promise.resolve(isGranted)
+                    },
+                    Manifest.permission.POST_NOTIFICATIONS
+                )
+            } else {
+                val activity = appContext.currentActivity
+                if (activity == null) {
+                    promise.resolve(false)
+                    return@AsyncFunction
+                }
+                ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.POST_NOTIFICATIONS), 104)
+                val postGranted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) == PackageManager.PERMISSION_GRANTED
+                promise.resolve(postGranted)
+            }
         }
 
         AsyncFunction("isDefaultAssistant") {

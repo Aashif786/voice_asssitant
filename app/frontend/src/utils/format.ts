@@ -25,3 +25,17 @@ export function greeting(): string {
 }
 
 export const formatGB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+
+const MB_BYTES = 1024 ** 2;
+const GB_BYTES = 1024 ** 3;
+
+export function formatSize(bytes: number, fallbackLabel?: string): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return fallbackLabel !== undefined ? fallbackLabel : "0 MB";
+  }
+  if (bytes < GB_BYTES) {
+    const mb = bytes / MB_BYTES;
+    return mb < 10 ? `${mb.toFixed(1)} MB` : `${Math.round(mb)} MB`;
+  }
+  return `${(bytes / GB_BYTES).toFixed(1)} GB`;
+}

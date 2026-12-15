@@ -28,13 +28,80 @@ import { nativeWakeWordEngine } from "./NativeWakeWordEngine";
 const SAMPLE_RATE = 16000; // Whisper expects 16 kHz mono
 const BYTES_PER_SEC = SAMPLE_RATE * 2; // PCM16
 const MAX_SECONDS = 30; // Whisper's native window
-const PARTIAL_EVERY_MS = 1500;
-const MIN_AUDIO_BYTES = BYTES_PER_SEC / 2;
+const PARTIAL_EVERY_MS = 3500;
+const MAX_PARTIAL_BYTES = BYTES_PER_SEC * 4; // Bounded 4s tail slice for live partials
+const MIN_AUDIO_BYTES = BYTES_PER_SEC / 4; // 250ms minimum to capture short commands
+const WHISPER_IDLE_RELEASE_MS = 120000;
+const VAD_SILENCE_COMMIT_MS = 1500;
+const VAD_SPEECH_RMS_MIN = 240;
+
+const WHISPER_NOISE_MARKER_RE =
+  /\[(?:BLANK_AUDIO|Silence|silence|inaudible|INAUDIBLE|Music|music|Applause|Laughter|Noise|noise)\]|\((?:silence|inaudible|music|clicking|buzzing|coughing|laughter|applause|sighs)\)/gi;
+
+export function cleanWhisperTranscript(raw: string): string {
+  const cleaned = (raw || "").replace(WHISPER_NOISE_MARKER_RE, " ").replace(/\s+/g, " ").trim();
+  if (/^[\[(][^\])\n]{1,40}[\])]$/.test(cleaned)) {
+    return "";
+  }
+  return cleaned;
+}
+
+function computePcm16Rms(buf: Buffer): number {
+  const sampleCount = Math.floor(buf.length / 2);
+  if (sampleCount <= 0) return 0;
+  let sumSq = 0;
+  let counted = 0;
+  for (let i = 0; i < sampleCount; i += 4) {
+    const s = buf.readInt16LE(i * 2);
+    sumSq += s * s;
+    counted++;
+  }
+  return counted > 0 ? Math.sqrt(sumSq / counted) : 0;
+}
+
+const LANGUAGE_MAP: Record<string, { whisper: string; bcp47: string }> = {
+  "english (us)": { whisper: "en", bcp47: "en-US" },
+  "english (uk)": { whisper: "en", bcp47: "en-GB" },
+  "english (india)": { whisper: "en", bcp47: "en-IN" },
+  english: { whisper: "en", bcp47: "en-US" },
+  hindi: { whisper: "hi", bcp47: "hi-IN" },
+  spanish: { whisper: "es", bcp47: "es-ES" },
+  german: { whisper: "de", bcp47: "de-DE" },
+  french: { whisper: "fr", bcp47: "fr-FR" },
+};
+
+/** Map UI language names or BCP-47 tags to Whisper ISO-639-1 language codes. */
+export function toWhisperLang(language: string): string {
+  const raw = (language || "en").trim();
+  const mapped = LANGUAGE_MAP[raw.toLowerCase()];
+  if (mapped) return mapped.whisper;
+  const iso = raw.split(/[-_]/)[0].trim().toLowerCase();
+  return /^[a-z]{2,3}$/.test(iso) ? iso : "en";
+}
+
+/** Map UI language names or ISO codes to BCP-47 locales for system speech recognizers. */
+export function toBcp47Locale(language: string): string {
+  const raw = (language || "en-US").trim();
+  const mapped = LANGUAGE_MAP[raw.toLowerCase()];
+  if (mapped) return mapped.bcp47;
+  const normalized = raw.replace(/_/g, "-");
+  if (/^[a-z]{2,3}-[a-zA-Z]{2,4}$/.test(normalized)) {
+    const [lang, region] = normalized.split("-");
+    return `${lang.toLowerCase()}-${region.toUpperCase()}`;
+  }
+  if (/^[a-z]{2,3}$/i.test(normalized)) {
+    const lower = normalized.toLowerCase();
+    const byIso = Object.values(LANGUAGE_MAP).find((v) => v.whisper === lower);
+    return byIso ? byIso.bcp47 : lower;
+  }
+  return "en-US";
+}
 
 /**
  * On-device Whisper STT (whisper.rn >= 0.7).
  * Raw mic PCM is streamed with @fugood/react-native-audio-pcm-stream,
- * re-transcribed periodically for live partials, and transcribed on stop for the final text.
+ * periodically transcribed on a bounded 4s sliding window for live partials,
+ * and transcribed once on stop for the final text.
  */
 class WhisperSpeechRecognition implements SpeechRecognitionEngine {
   readonly name = "Whisper (on-device)";
@@ -49,16 +116,58 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
   private totalBytes = 0;
   private timer: ReturnType<typeof setInterval> | null = null;
   private busy: Promise<string> | null = null;
+  private currentJobStop: (() => Promise<void>) | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private language = "en";
+  private englishOnlyModel = false;
   private onTranscript: ((e: TranscriptEvent) => void) | null = null;
   private lastText = "";
+  private speechDetected = false;
+  private lastSpeechAt = 0;
+  private noiseFloorRms = 120;
+  private vadStopping = false;
 
-  setModel(path: string | null): void {
-    if (path === this.modelPath) return;
-    this.modelPath = path;
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private resetIdleTimer(): void {
+    this.clearIdleTimer();
+    if (!this.ctx) return;
+    this.idleTimer = setTimeout(() => {
+      if (this.listening || this.busy) {
+        this.resetIdleTimer();
+      } else {
+        void this.release();
+      }
+    }, WHISPER_IDLE_RELEASE_MS);
+  }
+
+  async release(): Promise<void> {
+    this.clearIdleTimer();
+    if (this.currentJobStop) {
+      try {
+        await this.currentJobStop();
+      } catch {
+        /* ignore */
+      }
+      this.currentJobStop = null;
+    }
     const old = this.ctx;
     this.ctx = null;
-    if (old) void old.release().catch(() => {});
+    if (old) {
+      await old.release().catch(() => {});
+    }
+  }
+
+  setModel(path: string | null, englishOnly = false): void {
+    this.englishOnlyModel = englishOnly;
+    if (path === this.modelPath) return;
+    this.modelPath = path;
+    void this.release();
   }
 
   isAvailable(): boolean {
@@ -73,7 +182,10 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
   }
 
   private async ensureContext(): Promise<boolean> {
-    if (this.ctx) return true;
+    if (this.ctx) {
+      this.resetIdleTimer();
+      return true;
+    }
     if (!WhisperRN || !this.modelPath) return false;
     if (this.loading) return this.loading;
 
@@ -91,18 +203,21 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
     }
 
     this.loading = (async () => {
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
       try {
-        const initPromise = WhisperRN.initWhisper({ filePath: rawPath, useGpu: false });
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error("Whisper initialization timed out after 45s")), 45000)
-        );
+        const initPromise = WhisperRN.initWhisper({ filePath: rawPath, useGpu: false } as any);
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error("Whisper initialization timed out after 45s")), 45000);
+        });
         this.ctx = await Promise.race([initPromise, timeoutPromise]);
+        this.resetIdleTimer();
         return true;
       } catch (e) {
         console.warn("[whisper] initWhisper failed", e);
         this.ctx = null;
         return false;
       } finally {
+        if (timeoutId) clearTimeout(timeoutId);
         this.loading = null;
       }
     })();
@@ -121,34 +236,70 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
       while (this.totalBytes - (this.chunks[0]?.length ?? 0) >= max && this.chunks.length > 1) {
         this.totalBytes -= this.chunks.shift()!.length;
       }
+
+      const rms = computePcm16Rms(buf);
+      const now = Date.now();
+      const threshold = Math.max(VAD_SPEECH_RMS_MIN, this.noiseFloorRms * 2.5);
+      if (rms >= threshold) {
+        this.speechDetected = true;
+        this.lastSpeechAt = now;
+      } else {
+        if (!this.speechDetected || this.chunks.length <= 6) {
+          this.noiseFloorRms = this.noiseFloorRms * 0.8 + Math.min(rms, 600) * 0.2;
+        }
+        if (
+          this.speechDetected &&
+          !this.vadStopping &&
+          this.totalBytes >= MIN_AUDIO_BYTES &&
+          now - this.lastSpeechAt >= VAD_SILENCE_COMMIT_MS
+        ) {
+          this.vadStopping = true;
+          void this.stop();
+        }
+      }
     });
   }
 
-  private snapshot(): ArrayBuffer | null {
+  private snapshot(maxBytes?: number): ArrayBuffer | null {
     if (this.totalBytes < MIN_AUDIO_BYTES) return null;
-    const merged = Buffer.concat(this.chunks, this.totalBytes);
+    let merged: Uint8Array = Buffer.concat(this.chunks, this.totalBytes);
+    if (maxBytes && merged.length > maxBytes) {
+      merged = merged.subarray(merged.length - maxBytes);
+    }
     const len = merged.length - (merged.length % 2);
+    if (len < MIN_AUDIO_BYTES) return null;
     const out = new ArrayBuffer(len);
     new Uint8Array(out).set(merged.subarray(0, len));
     return out;
   }
 
-  private transcribeNow(): Promise<string> {
+  private transcribeNow(partialOnly: boolean): Promise<string> {
     if (this.busy) return this.busy;
-    const audio = this.snapshot();
+    const audio = this.snapshot(partialOnly ? MAX_PARTIAL_BYTES : undefined);
     if (!audio || !this.ctx) return Promise.resolve(this.lastText);
     const ctx = this.ctx;
     this.busy = (async () => {
+      let jobStop: (() => Promise<void>) | null = null;
       try {
-        const { promise } = ctx.transcribeData(audio, { language: this.language });
+        const { stop, promise } = ctx.transcribeData(audio, {
+          language: this.language,
+          maxThreads: 2,
+        });
+        jobStop = stop;
+        this.currentJobStop = stop;
         const res = await promise;
-        const text = (res.result || "").trim();
-        if (text) this.lastText = text;
-        return this.lastText;
+        const text = cleanWhisperTranscript(res.result || "");
+        if (text && !partialOnly) {
+          this.lastText = text;
+        }
+        return text || (partialOnly ? "" : this.lastText);
       } catch (e) {
         console.warn("[whisper] transcribe failed", e);
         return this.lastText;
       } finally {
+        if (this.currentJobStop === jobStop) {
+          this.currentJobStop = null;
+        }
         this.busy = null;
       }
     })();
@@ -156,25 +307,30 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
   }
 
   async start(language: string, onTranscript: (e: TranscriptEvent) => void): Promise<{ ok: boolean; reason?: string }> {
+    this.clearIdleTimer();
     const why = this.reason();
     if (why) return { ok: false, reason: why };
     const ready = await this.ensureContext();
     if (!ready || !this.ctx) return { ok: false, reason: "Could not load speech model. Re-download it in Models." };
     if (!LiveAudioStream) return { ok: false, reason: missingNativeReason("whisper") ?? "Microphone stream unavailable." };
 
-    this.language = language.startsWith("en") ? "en" : language.slice(0, 2).toLowerCase();
+    this.language = this.englishOnlyModel ? "en" : toWhisperLang(language);
     this.onTranscript = onTranscript;
     this.chunks = [];
     this.totalBytes = 0;
     this.lastText = "";
+    this.speechDetected = false;
+    this.lastSpeechAt = Date.now();
+    this.noiseFloorRms = 120;
+    this.vadStopping = false;
 
     try {
-      LiveAudioStream.init({
+      await LiveAudioStream.init({
         sampleRate: SAMPLE_RATE,
         channels: 1,
         bitsPerSample: 16,
-        audioSource: 6, // VOICE_RECOGNITION
-        bufferSize: 4096,
+        audioSource: 1, // MediaRecorder.AudioSource.MIC for consistent Android mic gain
+        bufferSize: 2048,
         wavFile: "",
       });
       this.attachListener();
@@ -182,12 +338,13 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
       LiveAudioStream.start();
     } catch (e: any) {
       this.listening = false;
+      this.resetIdleTimer();
       return { ok: false, reason: e?.message || "Microphone capture failed." };
     }
 
     this.timer = setInterval(() => {
-      if (!this.listening || this.busy) return;
-      void this.transcribeNow().then((text) => {
+      if (!this.listening || this.busy || !this.speechDetected) return;
+      void this.transcribeNow(true).then((text) => {
         if (this.listening && text) this.onTranscript?.({ text, isFinal: false });
       });
     }, PARTIAL_EVERY_MS);
@@ -204,12 +361,23 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
     } catch {
       /* ignore */
     }
-    if (this.busy) await this.busy;
-    const text = await this.transcribeNow();
+    if (this.currentJobStop) {
+      try {
+        await this.currentJobStop();
+      } catch {
+        /* ignore */
+      }
+      this.currentJobStop = null;
+    }
+    if (this.busy) {
+      await this.busy.catch(() => "");
+    }
+    const text = await this.transcribeNow(false);
     this.onTranscript?.({ text, isFinal: true });
     this.onTranscript = null;
     this.chunks = [];
     this.totalBytes = 0;
+    this.resetIdleTimer();
   }
 
   async cancel(): Promise<void> {
@@ -222,8 +390,17 @@ class WhisperSpeechRecognition implements SpeechRecognitionEngine {
     } catch {
       /* ignore */
     }
+    if (this.currentJobStop) {
+      try {
+        await this.currentJobStop();
+      } catch {
+        /* ignore */
+      }
+      this.currentJobStop = null;
+    }
     this.chunks = [];
     this.totalBytes = 0;
+    this.resetIdleTimer();
   }
 }
 
@@ -270,7 +447,7 @@ class SystemSpeechRecognition implements SpeechRecognitionEngine {
           const rec = new SpeechRec();
           rec.continuous = true;
           rec.interimResults = true;
-          rec.lang = language.startsWith("en") ? "en-US" : language;
+          rec.lang = toBcp47Locale(language);
 
           rec.onresult = (event: any) => {
             let interim = "";
@@ -333,13 +510,17 @@ class SystemSpeechRecognition implements SpeechRecognitionEngine {
         this.cleanupListeners();
       });
 
-      const res = await AndroidAssistant.startSystemSpeech(language.startsWith("en") ? "en-US" : language);
+      const res = await AndroidAssistant.startSystemSpeech(toBcp47Locale(language));
       if (res && res.ok) {
         return { ok: true };
       }
+      this.listening = false;
+      this.cleanupListeners();
+      return { ok: false, reason: "System speech recognition failed to start." };
     }
 
-    return { ok: true };
+    this.listening = false;
+    return { ok: false, reason: "System speech recognition is unavailable." };
   }
 
   async stop(): Promise<void> {
@@ -511,6 +692,24 @@ class DynamicSpeechRecognition implements SpeechRecognitionEngine {
     this.activeModelId = id;
   }
 
+  private resolveWhisperConfig(id: string | null): { isWhisper: boolean; englishOnly: boolean } {
+    if (!id) return { isWhisper: false, englishOnly: false };
+    const meta = modelService.findModel(id);
+    if (meta) {
+      const isWhisper =
+        meta.type === "stt" &&
+        meta.requiresDownload &&
+        meta.execution === "local" &&
+        meta.format.toUpperCase() === "GGML";
+      const englishOnly =
+        Boolean(meta.downloadUrl?.includes(".en.bin")) ||
+        (meta.languages.length === 1 && meta.languages[0].toUpperCase() === "EN");
+      return { isWhisper, englishOnly };
+    }
+    const isWhisper = id.startsWith("stt-whisper") || id.startsWith("stt-distil");
+    return { isWhisper, englishOnly: false };
+  }
+
   private resolveEngine(): { engine: SpeechRecognitionEngine | null; error?: string } {
     const id = this.activeModelId;
     if (!id) {
@@ -525,7 +724,18 @@ class DynamicSpeechRecognition implements SpeechRecognitionEngine {
       return { engine: null, error: "System speech recognition is not available." };
     }
 
-    if (id.startsWith("stt-whisper") || id.startsWith("stt-distil") || id.startsWith("stt-moonshine")) {
+    if (id === "stt-companion") {
+      if (this.backend.isAvailable()) {
+        return { engine: this.backend };
+      }
+      if (this.system.isAvailable()) {
+        return { engine: this.system };
+      }
+      return { engine: null, error: "Companion backend is not configured for remote STT." };
+    }
+
+    const { isWhisper } = this.resolveWhisperConfig(id);
+    if (isWhisper) {
       if (this.whisper.isAvailable()) {
         return { engine: this.whisper };
       }
@@ -537,16 +747,6 @@ class DynamicSpeechRecognition implements SpeechRecognitionEngine {
         return { engine: this.system };
       }
       return { engine: null, error: "The selected Whisper model is not downloaded. Please download it in the Models tab." };
-    }
-
-    if (id === "stt-companion") {
-      if (this.backend.isAvailable()) {
-        return { engine: this.backend };
-      }
-      if (this.system.isAvailable()) {
-        return { engine: this.system };
-      }
-      return { engine: null, error: "Companion backend is not configured for remote STT." };
     }
 
     if (this.backend.isAvailable()) return { engine: this.backend };
@@ -571,12 +771,19 @@ class DynamicSpeechRecognition implements SpeechRecognitionEngine {
   }
 
   async start(language: string, onTranscript: (e: TranscriptEvent) => void): Promise<{ ok: boolean; reason?: string }> {
-    // Sync current model selection from state
+    if (this.runningEngine) {
+      await this.cancel();
+    }
+
+    // Sync current model selection from state (supports built-in & fetched hf-* GGML models)
     try {
       const state = await modelService.loadState();
       this.activeModelId = state.selectedStt;
-      if (state.selectedStt?.startsWith("stt-whisper")) {
-        this.whisper.setModel(modelService.pathFor(state.selectedStt));
+      const { isWhisper, englishOnly } = this.resolveWhisperConfig(state.selectedStt);
+      if (isWhisper && state.selectedStt) {
+        this.whisper.setModel(modelService.pathFor(state.selectedStt), englishOnly);
+      } else {
+        this.whisper.setModel(null);
       }
     } catch {
       /* ignore */
@@ -586,6 +793,9 @@ class DynamicSpeechRecognition implements SpeechRecognitionEngine {
     if (!engine) {
       return { ok: false, reason: error ?? "Speech recognition is unavailable." };
     }
+
+    // Pause wake-word foreground listener before opening the microphone to prevent dual-mic contention
+    await wakeWordEngine.pause?.().catch(() => {});
 
     const res = await engine.start(language, onTranscript);
     if (!res.ok) {
@@ -605,6 +815,7 @@ class DynamicSpeechRecognition implements SpeechRecognitionEngine {
           return fallbackRes;
         }
       }
+      await wakeWordEngine.resume?.().catch(() => {});
       return res;
     }
 
@@ -615,46 +826,125 @@ class DynamicSpeechRecognition implements SpeechRecognitionEngine {
   async stop(): Promise<void> {
     const active = this.runningEngine || this.resolveEngine().engine;
     this.runningEngine = null;
-    if (active) await active.stop();
+    try {
+      if (active) await active.stop();
+    } finally {
+      await wakeWordEngine.resume?.().catch(() => {});
+    }
   }
 
   async cancel(): Promise<void> {
     const active = this.runningEngine || this.resolveEngine().engine;
     this.runningEngine = null;
-    if (active) await active.cancel();
+    try {
+      if (active) await active.cancel();
+    } finally {
+      await wakeWordEngine.resume?.().catch(() => {});
+    }
   }
 }
 
-/** Native TTS via expo-speech with safety timeout. */
+/** Native TTS via expo-speech with safety timeout, wake-word pausing, and voice/pitch matching. */
 class ExpoSpeechSynthesis implements SpeechSynthesisEngine {
   readonly name = "System TTS (on-device)";
   readonly isSimulated = false;
 
-  speak(text: string, { rate }: { rate: number; voice: string }): Promise<void> {
+  private cachedVoices: Speech.Voice[] | null = null;
+  private activeSession = 0;
+  private activeDone: (() => void) | null = null;
+
+  private async getVoices(): Promise<Speech.Voice[]> {
+    if (this.cachedVoices) return this.cachedVoices;
+    try {
+      const voices = await Speech.getAvailableVoicesAsync();
+      this.cachedVoices = Array.isArray(voices) ? voices : [];
+      return this.cachedVoices;
+    } catch {
+      return [];
+    }
+  }
+
+  private async resolveVoiceOptions(voice: string): Promise<{ pitch: number; voiceId?: string }> {
+    const lower = (voice || "").toLowerCase();
+    const pitch = lower.includes("leo") ? 0.9 : lower.includes("nova") ? 1.1 : 1.0;
+
+    const voices = await this.getVoices();
+    if (voices.length === 0) return { pitch };
+
+    // Direct identifier/name match first
+    const exact = voices.find((v) => v.identifier === voice || v.name === voice);
+    if (exact) return { pitch, voiceId: exact.identifier };
+
+    const enVoices = voices.filter((v) => v.language?.toLowerCase().startsWith("en"));
+    const pool = enVoices.length > 0 ? enVoices : voices;
+
+    let pattern: RegExp;
+    let fallbackIndex = 0;
+    if (lower.includes("leo")) {
+      pattern = /\b(leo|male|man|daniel|alex|arthur|oliver|ryan|matthew)\b|[-_](iom|iol|tpd|x-.*d)\b/i;
+      fallbackIndex = Math.min(1, pool.length - 1);
+    } else if (lower.includes("nova")) {
+      pattern = /\b(nova|samantha|karen|victoria|serena|ava|emma|female|woman)\b|[-_](iob|tpf|sfg)\b/i;
+      fallbackIndex = Math.min(2, pool.length - 1);
+    } else {
+      pattern = /\b(aria|neutral|female|samantha|allison|susan|default)\b|[-_](sfg|x-sfg)\b/i;
+      fallbackIndex = 0;
+    }
+
+    const matched = pool.find((v) => pattern.test(`${v.name} ${v.identifier}`)) ?? pool[fallbackIndex];
+    return { pitch, voiceId: matched?.identifier };
+  }
+
+  speak(text: string, { rate, voice }: { rate: number; voice: string }): Promise<void> {
     this.stop();
+    const session = ++this.activeSession;
+
     return new Promise<void>((resolve) => {
       let resolved = false;
+      let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
       const done = () => {
         if (!resolved) {
           resolved = true;
-          clearTimeout(timeoutId);
+          if (timeoutId) clearTimeout(timeoutId);
+          if (this.activeDone === done) {
+            this.activeDone = null;
+          }
+          if (session === this.activeSession) {
+            void wakeWordEngine.resume?.().catch(() => {});
+          }
           resolve();
         }
       };
 
-      // Safety timeout: never let speech synthesis keep assistant stuck in "speaking" state
-      const timeoutId = setTimeout(done, 15000);
+      this.activeDone = done;
+      const safetyMs = Math.max(15000, Math.min(60000, text.length * 120));
+      timeoutId = setTimeout(done, safetyMs);
 
-      try {
-        Speech.speak(text, {
-          rate: rate || 1.0,
-          onDone: done,
-          onStopped: done,
-          onError: done,
-        });
-      } catch {
-        done();
-      }
+      void (async () => {
+        try {
+          await wakeWordEngine.pause?.().catch(() => {});
+          if (resolved || session !== this.activeSession) {
+            done();
+            return;
+          }
+          const { pitch, voiceId } = await this.resolveVoiceOptions(voice);
+          if (resolved || session !== this.activeSession) {
+            done();
+            return;
+          }
+          Speech.speak(text, {
+            rate: rate || 1.0,
+            pitch,
+            ...(voiceId ? { voice: voiceId } : {}),
+            onDone: done,
+            onStopped: done,
+            onError: done,
+          });
+        } catch {
+          done();
+        }
+      })();
     });
   }
 
@@ -664,6 +954,7 @@ class ExpoSpeechSynthesis implements SpeechSynthesisEngine {
     } catch {
       /* ignore */
     }
+    this.activeDone?.();
   }
 }
 

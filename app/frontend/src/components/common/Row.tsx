@@ -33,12 +33,41 @@ type RowProps = {
   testID: string;
 };
 
-export function Row({ icon, title, subtitle, value, status, onPress, switchValue, onSwitch, danger, last, right, testID }: RowProps) {
+export function Row({
+  icon,
+  title,
+  subtitle,
+  value,
+  status,
+  onPress,
+  switchValue,
+  onSwitch,
+  danger,
+  last,
+  right,
+  testID,
+}: RowProps) {
   const s = useStyles();
-  const { colors } = useTheme();
+  const { scheme, colors } = useTheme();
   const tint = danger ? colors.error : colors.onBrandTertiary;
+  const isSwitch = Boolean(onSwitch);
+  const trackOff = scheme === "light" ? colors.muted : colors.borderStrong;
+  const thumbColor = switchValue
+    ? colors.onBrandPrimary
+    : scheme === "light"
+    ? colors.surfaceSecondary
+    : colors.onSurfaceSecondary;
+
   return (
-    <Pressable onPress={onPress ?? (onSwitch ? () => onSwitch(!switchValue) : undefined)} disabled={!onPress && !onSwitch} testID={testID} style={({ pressed }) => [s.row, pressed && { backgroundColor: colors.surfaceTertiary }]}>
+    <Pressable
+      onPress={onPress ?? (onSwitch ? () => onSwitch(!switchValue) : undefined)}
+      disabled={!onPress && !onSwitch}
+      testID={testID}
+      accessibilityRole={isSwitch ? "switch" : onPress ? "button" : undefined}
+      accessibilityState={isSwitch ? { checked: !!switchValue } : undefined}
+      accessibilityLabel={title}
+      style={({ pressed }) => [s.row, pressed && { backgroundColor: colors.surfaceTertiary }]}
+    >
       {icon ? (
         <View style={[s.iconBox, danger && { backgroundColor: colors.surfaceTertiary }]}>
           <Icon name={icon} size={18} color={tint} />
@@ -46,14 +75,38 @@ export function Row({ icon, title, subtitle, value, status, onPress, switchValue
       ) : null}
       <View style={[s.body, !last && s.divider]}>
         <View style={s.texts}>
-          <Text style={[s.title, danger && { color: colors.error }]} numberOfLines={1}>{title}</Text>
-          {subtitle ? <Text style={s.subtitle} numberOfLines={2}>{subtitle}</Text> : null}
-          {status && status !== "implemented" ? <View style={{ marginTop: 6 }}><CapabilityStatus status={status} /></View> : null}
+          <Text style={[s.title, danger && { color: colors.error }]} numberOfLines={1}>
+            {title}
+          </Text>
+          {subtitle ? (
+            <Text style={s.subtitle} numberOfLines={2}>
+              {subtitle}
+            </Text>
+          ) : null}
+          {status && status !== "implemented" ? (
+            <View style={{ marginTop: 6 }}>
+              <CapabilityStatus status={status} />
+            </View>
+          ) : null}
         </View>
         {right}
-        {value ? <Text style={s.value} numberOfLines={1} testID={`${testID}-value`}>{value}</Text> : null}
+        {value ? (
+          <Text style={s.value} numberOfLines={1} testID={`${testID}-value`}>
+            {value}
+          </Text>
+        ) : null}
         {onSwitch ? (
-          <Switch value={!!switchValue} onValueChange={onSwitch} testID={`${testID}-switch`} trackColor={{ true: colors.brandPrimary, false: colors.surfaceTertiary }} thumbColor={colors.onBrandPrimary} />
+          <Switch
+            value={!!switchValue}
+            onValueChange={onSwitch}
+            testID={`${testID}-switch`}
+            accessibilityRole="switch"
+            accessibilityState={{ checked: !!switchValue }}
+            accessibilityLabel={title}
+            trackColor={{ true: colors.brandPrimary, false: trackOff }}
+            thumbColor={thumbColor}
+            ios_backgroundColor={trackOff}
+          />
         ) : onPress ? (
           <Icon name="chevron-forward" size={16} color={colors.muted} />
         ) : null}
@@ -64,11 +117,33 @@ export function Row({ icon, title, subtitle, value, status, onPress, switchValue
 
 const useStyles = makeStyles((c) => ({
   section: { marginBottom: 24 },
-  sectionTitle: { color: c.muted, fontSize: 12, fontWeight: "600", letterSpacing: 1, textTransform: "uppercase", marginBottom: 8, marginLeft: 4 },
-  group: { backgroundColor: c.surfaceSecondary, borderRadius: 18, borderWidth: 1, borderColor: c.border, overflow: "hidden" },
+  sectionTitle: {
+    color: c.muted,
+    fontSize: 12,
+    fontWeight: "600",
+    letterSpacing: 1,
+    textTransform: "uppercase",
+    marginBottom: 8,
+    marginLeft: 4,
+  },
+  group: {
+    backgroundColor: c.surfaceSecondary,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: c.border,
+    overflow: "hidden",
+  },
   footer: { color: c.muted, fontSize: 12.5, lineHeight: 18, marginTop: 8, marginHorizontal: 4 },
   row: { flexDirection: "row", alignItems: "center", paddingLeft: 14, minHeight: 60 },
-  iconBox: { width: 34, height: 34, borderRadius: 10, backgroundColor: c.brandTertiary, alignItems: "center", justifyContent: "center", marginRight: 12 },
+  iconBox: {
+    width: 34,
+    height: 34,
+    borderRadius: 10,
+    backgroundColor: c.brandTertiary,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+  },
   body: { flex: 1, flexDirection: "row", alignItems: "center", paddingVertical: 12, paddingRight: 14, gap: 8 },
   divider: { borderBottomWidth: 1, borderBottomColor: c.divider },
   texts: { flex: 1 },

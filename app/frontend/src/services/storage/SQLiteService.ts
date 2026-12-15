@@ -60,11 +60,17 @@ export const conversationRepository: ConversationRepository = {
     });
   },
   async clearAll() {
-    await (await db()).execAsync("DELETE FROM messages; DELETE FROM conversations;");
+    const d = await db();
+    await d.withTransactionAsync(async () => {
+      await d.runAsync("DELETE FROM messages");
+      await d.runAsync("DELETE FROM conversations");
+    });
   },
   async purgeOlderThan(ts) {
     const d = await db();
-    await d.runAsync("DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE updated_at < ?)", ts);
-    await d.runAsync("DELETE FROM conversations WHERE updated_at < ?", ts);
+    await d.withTransactionAsync(async () => {
+      await d.runAsync("DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE updated_at < ?)", ts);
+      await d.runAsync("DELETE FROM conversations WHERE updated_at < ?", ts);
+    });
   },
 };

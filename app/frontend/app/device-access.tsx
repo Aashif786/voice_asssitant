@@ -1,6 +1,6 @@
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
-import { AppState, AppStateStatus, StyleSheet, Text, View } from "react-native";
+import { AppState, type AppStateStatus, Linking, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Icon } from "@/src/components/common/Icon";
@@ -10,6 +10,7 @@ import { SheetButton } from "@/src/components/common/Sheet";
 import { KeyboardAwareScrollView } from "@/src/components/common/SafeKeyboard";
 import { useMicPermission } from "@/src/hooks/useMicPermission";
 import { AndroidAssistant } from "@/src/services/android/AndroidAssistant";
+import { audioCapture } from "@/src/services/audio/ExpoAudioCapture";
 import { makeStyles, useTheme } from "@/src/theme";
 
 interface PermissionStatus {
@@ -24,7 +25,7 @@ export default function DeviceAccessScreen() {
   const s = useStyles();
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
-  const { perm, request } = useMicPermission();
+  const { refresh, request } = useMicPermission();
 
   const [status, setStatus] = useState<PermissionStatus>({
     contacts: false,
@@ -36,38 +37,49 @@ export default function DeviceAccessScreen() {
 
   const checkStatuses = useCallback(async () => {
     try {
-      const contacts = await AndroidAssistant.hasContactsPermission();
-      const directCalls = await AndroidAssistant.hasDirectCallPermission();
-      const notifications = await AndroidAssistant.hasNotificationAccess();
-      const foregroundService = await AndroidAssistant.isForegroundServiceRunning();
-      const mic = perm?.status === "granted";
+      const [contacts, directCalls, notifications, foregroundService, micPerm] = await Promise.all([
+        AndroidAssistant.hasContactsPermission(),
+        AndroidAssistant.hasDirectCallPermission(),
+        AndroidAssistant.hasNotificationAccess(),
+        AndroidAssistant.isForegroundServiceRunning(),
+        audioCapture.getPermission(),
+      ]);
 
       setStatus({
         contacts,
         directCalls,
         notifications,
         foregroundService,
-        mic,
+        mic: micPerm.granted,
       });
     } catch {
       // In web/preview environment
     }
-  }, [perm]);
+  }, []);
 
   useFocusEffect(
     useCallback(() => {
-      checkStatuses();
-    }, [checkStatuses])
+      void refresh();
+      void checkStatuses();
+    }, [refresh, checkStatuses])
   );
 
   useEffect(() => {
     const sub = AppState.addEventListener("change", (state: AppStateStatus) => {
       if (state === "active") {
-        checkStatuses();
+        void refresh();
+        void checkStatuses();
       }
     });
     return () => sub.remove();
-  }, [checkStatuses]);
+  }, [refresh, checkStatuses]);
+
+  const openAppSettings = async () => {
+    const opened = await AndroidAssistant.openSettings("app");
+    if (!opened) {
+      await Linking.openSettings();
+    }
+  };
 
   return (
     <View style={[s.root, { backgroundColor: colors.surface }]}>
@@ -94,11 +106,13 @@ export default function DeviceAccessScreen() {
             icon="mic-outline"
             title="Microphone access"
             subtitle="Required for voice recognition & enrollment"
-            value={status.mic ? "Granted" : "Not granted"}
-            status={status.mic ? "implemented" : "planned"}
+            value={status.mic ? "Granted" : "Allow"}
             onPress={async () => {
-              await request();
+              const freshMic = await request();
               await checkStatuses();
+              if (!freshMic.granted && !freshMic.canAskAgain) {
+                await openAppSettings();
+              }
             }}
             testID="permission-mic"
           />
@@ -107,7 +121,6 @@ export default function DeviceAccessScreen() {
             title="Foreground listening service"
             subtitle="Persistent notification for uninterrupted wake-phrase detection"
             value={status.foregroundService ? "Active" : "Inactive"}
-            status={status.foregroundService ? "implemented" : "planned"}
             last
             testID="permission-fgs"
           />
@@ -121,14 +134,13 @@ export default function DeviceAccessScreen() {
             icon="people-outline"
             title="Contacts reading"
             subtitle="Queries ContactsContract to resolve contact names"
-            value={status.contacts ? "Granted" : "Not granted"}
-            status={status.contacts ? "implemented" : "planned"}
+            value={status.contacts ? "Granted" : "Allow"}
             onPress={async () => {
-              const res = await AndroidAssistant.requestContactsPermission();
+              const granted = await AndroidAssistant.requestContactsPermission();
+              const freshContacts = granted || (await AndroidAssistant.hasContactsPermission());
               await checkStatuses();
-              if (!res && !status.contacts) {
-                // If permission is permanently denied or OS requires manual toggle
-                AndroidAssistant.openSettings("app");
+              if (!freshContacts) {
+                await openAppSettings();
               }
             }}
             testID="permission-contacts"
@@ -137,14 +149,13 @@ export default function DeviceAccessScreen() {
             icon="call-outline"
             title="Direct phone calls"
             subtitle="Allows immediate dialing without opening dialer app"
-            value={status.directCalls ? "Granted" : "Not granted"}
-            status={status.directCalls ? "implemented" : "planned"}
+            value={status.directCalls ? "Granted" : "Allow"}
             onPress={async () => {
-              const res = await AndroidAssistant.requestCallPermission();
+              const granted = await AndroidAssistant.requestCallPermission();
+              const freshCall = granted || (await AndroidAssistant.hasDirectCallPermission());
               await checkStatuses();
-              if (!res && !status.directCalls) {
-                // If permission is permanently denied or OS requires manual toggle
-                AndroidAssistant.openSettings("app");
+              if (!freshCall) {
+                await openAppSettings();
               }
             }}
             last
@@ -160,8 +171,7 @@ export default function DeviceAccessScreen() {
             icon="notifications-outline"
             title="Notification listener"
             subtitle="Allows assistant to summarize recent notifications"
-            value={status.notifications ? "Granted" : "Not granted"}
-            status={status.notifications ? "implemented" : "planned"}
+            value={status.notifications ? "Granted" : "Allow"}
             onPress={() => AndroidAssistant.openNotificationAccessSettings()}
             testID="permission-notif"
           />
@@ -180,13 +190,7 @@ export default function DeviceAccessScreen() {
           <SheetButton
             label="Open Android App Settings"
             testID="btn-open-app-settings"
-            onPress={() => AndroidAssistant.openSettings("app")}
-          />
-          <SheetButton
-            label="Open Notification Access Settings"
-            tone="ghost"
-            testID="btn-open-notif-settings"
-            onPress={() => AndroidAssistant.openNotificationAccessSettings()}
+            onPress={openAppSettings}
           />
         </View>
       </KeyboardAwareScrollView>
